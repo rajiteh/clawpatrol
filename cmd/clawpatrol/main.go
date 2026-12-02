@@ -1043,6 +1043,9 @@ func (g *Gateway) reloadConfigFromFileLocked(path string) error {
 	if prev := g.cfg.Load(); prev != nil && prev.LogPath() != next.LogPath() {
 		log.Printf("config reload: log_path changed to %q; takes effect on restart", next.LogPath())
 	}
+	if prev := g.cfg.Load(); prev != nil && prev.EnrollmentListen() != next.EnrollmentListen() {
+		log.Printf("config reload: enrollment_listen changed to %q; takes effect on restart", next.EnrollmentListen())
+	}
 	if prev := g.cfg.Load(); prev != nil && prev.Join().WGMTU != next.Join().WGMTU {
 		log.Printf("config reload: wireguard.mtu changed to %d; takes effect on restart", next.Join().WGMTU)
 	}
@@ -4054,9 +4057,16 @@ func runGateway(args []string) {
 
 	dashListen := cfg.DashboardListen()
 	if dashListen != "" {
-		mux := newWebMux(g, cfg.Join(), cfg.PublicURL())
+		mux := newDashboardMux(g, cfg)
 		go serveHTTPLogged("dashboard", dashListen, mux)
 		log.Printf("dashboard: http://%s", dashListen)
+	}
+	// enrollment_listen serves only the bridge's enrollment API, so the
+	// dashboard can stay on loopback while workloads still register.
+	if enrollListen := cfg.EnrollmentListen(); enrollListen != "" {
+		mux := enrollmentOnlyHandler(newWebMux(g, cfg.Join(), cfg.PublicURL()))
+		go serveHTTPLogged("enrollment", enrollListen, mux)
+		log.Printf("enrollment API: http://%s", enrollListen)
 	}
 	go serveHTTPLogged("pprof", "127.0.0.1:6060", nil)
 	go g.servePorts()
@@ -4067,7 +4077,8 @@ func runGateway(args []string) {
 	// netstack (AllowedIPs=0.0.0.0/0). The promiscuous forwarder
 	// accepts SYNs to any dst IP/port:
 	//   - 443    → MITM (g.handle does SNI peek + rule dispatch)
-	//   - dash   → dashboard mux
+	//   - dash   → dashboard mux (not for enrolled peers when
+	//              dashboard_deny_enrolled_peers is on; they relay)
 	//   - else   → transparent relay to the real upstream
 	// No /etc/hosts hack needed on clients — agents resolve real
 	// hostnames via public DNS and the gateway intercepts at L3.
@@ -4087,7 +4098,7 @@ func runGateway(args []string) {
 		if cfg.IsEnrollmentEnabled() {
 			log.Printf("enrollment: enabled")
 		}
-		dashMux := newWebMux(g, cfg.Join(), cfg.PublicURL())
+		dashMux := newDashboardMux(g, cfg)
 		dashPort := portOf(dashListen)
 		tcpDispatch := func(c net.Conn, dstIP string, dstPort uint16) {
 			log.Printf("wg-fwd: %s:%d", dstIP, dstPort)
@@ -4103,7 +4114,7 @@ func runGateway(args []string) {
 				// hostname maps to. Future RequiresVIP plugins can
 				// branch on ep.Plugin.Type inside handleVIPConn.
 				g.handleVIPConn(c, dstIP, dstPort)
-			case dashPort != 0 && int(dstPort) == dashPort:
+			case dashPort != 0 && int(dstPort) == dashPort && g.tunnelDashboardAllowed(c):
 				_ = http.Serve(&oneShotListener{c: c}, dashMux)
 			default:
 				// Direct-IP dispatch via conn-index: catches
@@ -4191,7 +4202,7 @@ func runGateway(args []string) {
 			log.Printf("tsnet: funnel public_url not derived after 60s — dashboard will show the loopback URL in join hints")
 		}()
 	}
-	tsnetDashMux := newWebMux(g, cfg.Join(), cfg.PublicURL())
+	tsnetDashMux := newDashboardMux(g, cfg)
 	tsnetDashPort := portOf(dashListen)
 	if tsnetServer != nil {
 		// Seed gateway tailscale IP for /api/join responses so clients

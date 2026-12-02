@@ -11,8 +11,13 @@ metadata:
 data:
   gateway.hcl: |
     gateway {
-      dashboard_listen = "0.0.0.0:8080"
-      state_dir        = "/opt/clawpatrol"
+      # Agents reach only the enrollment API. The dashboard stays on loopback;
+      # reach it with `kubectl port-forward`. Enrolled peers get no dashboard
+      # inside the tunnel.
+      dashboard_listen              = "127.0.0.1:8080"
+      enrollment_listen             = "0.0.0.0:8081"
+      dashboard_deny_enrolled_peers = true
+      state_dir                     = "/opt/clawpatrol"
 
       wireguard {
         subnet_cidr = "10.55.0.0/24"

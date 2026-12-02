@@ -20,7 +20,8 @@
 #   - Workload namespace: `agents`.
 #   - Gateway ServiceAccount: `clawpatrol-gateway`.
 #   - Workload ServiceAccount: `agent-runner`.
-#   - API Service: `clawpatrol-api.clawpatrol.svc:8080`.
+#   - API Service: `clawpatrol-api.clawpatrol.svc:8081`, the enrollment API
+#     only. The dashboard listens on 127.0.0.1:8080 in the gateway Pod.
 #   - WireGuard Service: `clawpatrol-wg.clawpatrol.svc:51820`.
 #   - Enrollment authorizer: `kubernetes_token_review/agents`.
 #   - Projected token audience: `clawpatrol`.

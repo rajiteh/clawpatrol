@@ -42,7 +42,7 @@ spec:
       imagePullPolicy: Never
       args:
         - bridge
-        - --gateway-url=http://clawpatrol-api.clawpatrol-e2e.svc:8080
+        - --gateway-url=http://clawpatrol-api.clawpatrol-e2e.svc:8081
         - --authorizer=kubernetes_token_review/agents
         - --kubernetes-token-path=/var/run/secrets/tokens/clawpatrol-token
         - --env-out=/clawpatrol/env
@@ -138,7 +138,7 @@ spec:
       imagePullPolicy: Never
       args:
         - bridge
-        - --gateway-url=http://clawpatrol-api.clawpatrol-e2e.svc:8080
+        - --gateway-url=http://clawpatrol-api.clawpatrol-e2e.svc:8081
         - --authorizer=kubernetes_token_review/agents
         - --kubernetes-token-path=/var/run/secrets/tokens/clawpatrol-token
         - --env-out=/clawpatrol/env
