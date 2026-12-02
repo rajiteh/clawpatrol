@@ -6,8 +6,13 @@
 # the execution container stays restricted.
 
 gateway {
-  dashboard_listen = "0.0.0.0:8080"
-  state_dir        = "/opt/clawpatrol"
+  # Workloads register on enrollment_listen, which serves only the bridge's
+  # enrollment API. The dashboard stays on loopback, and enrolled peers get no
+  # dashboard inside the tunnel.
+  dashboard_listen              = "127.0.0.1:8080"
+  enrollment_listen             = "0.0.0.0:8081"
+  dashboard_deny_enrolled_peers = true
+  state_dir                     = "/opt/clawpatrol"
 
   wireguard {
     subnet_cidr = "10.55.0.0/24"

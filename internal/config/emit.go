@@ -191,6 +191,10 @@ func emitGatewayBlock(body *hclwrite.Body, s *GatewaySettings) {
 		}
 	}
 	setStr("dashboard_listen", s.DashboardListen)
+	if s.DashboardDenyEnrolledPeers {
+		gw.SetAttributeValue("dashboard_deny_enrolled_peers", cty.BoolVal(true))
+	}
+	setStr("enrollment_listen", s.EnrollmentListen)
 	if len(s.DashboardHosts) > 0 {
 		gw.SetAttributeValue("dashboard_hosts", StringListVal(s.DashboardHosts))
 	}

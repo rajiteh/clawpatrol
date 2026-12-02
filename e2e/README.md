@@ -36,6 +36,11 @@ The script validates:
 - restricted agent container contract,
 - tunnel routing through the WireGuard interface,
 - a TCP request through the tunnel,
+- dashboard isolation: the agent gets no dashboard `/info` on the gateway
+  tunnel IP, the gateway Pod IP, or the API Service at the dashboard port,
+  and the API Service returns 404 for `/info`, `/ca.crt`, `/api/state`,
+  `/__login`, and `/`. The dashboard returns 404 for the register path.
+  Enrollment, env fetch, and deregistration go through `enrollment_listen`,
 - the enrolled `wg_peers` row and WireGuard peer state,
 - rx_bytes liveness (a live tunnel holds its peer past the liveness window),
 - sidecar self-heal (a severed tunnel drives in-process re-enrollment with a

@@ -4,6 +4,7 @@
 # Builds the workspace into a kind-loaded image, applies the e2e kustomize
 # overlay (examples base + *-e2e isolation), and drives the full lifecycle:
 # enroll -> handoff -> restricted-agent contract -> tunnel data path ->
+# dashboard isolation ->
 # wg_peers enrollment row -> rx_bytes liveness -> deregister/reap ->
 # peer revocation.
 #
@@ -43,6 +44,8 @@ E2E_HTTP="clawpatrol-e2e-http"
 # --resolve entries.
 LOCKDOWN_API_IP="10.96.200.20"
 LOCKDOWN_WG_IP="10.96.200.21"
+# First address of wireguard.subnet_cidr in the overlay's gateway.hcl.
+GATEWAY_TUNNEL_IP="10.55.0.1"
 
 KUBECTL=(kubectl --context "${KUBE_CONTEXT}")
 WORKDIR="$(mktemp -d "${TMPDIR:-/tmp}/clawpatrol-k8s-e2e.XXXXXX")"
@@ -388,6 +391,39 @@ if [[ "${CHECK_LOCKDOWN}" == "1" ]]; then
   fi
 fi
 
+log "checking that the agent cannot reach the dashboard"
+# The gateway keeps the dashboard on 127.0.0.1:8080, serves the bridge API on
+# enrollment_listen (8081, the clawpatrol-api Service port), and sets
+# dashboard_deny_enrolled_peers.
+dashboard_info() { grep -q '"clawpatrol"'; }
+gateway_exec sh -lc "curl -sS --max-time 5 http://127.0.0.1:8080/info" | dashboard_info ||
+  fail "the dashboard does not answer /info on 127.0.0.1:8080 in the gateway pod"
+# With enrollment_listen set, the dashboard refuses registration.
+for method in POST DELETE; do
+  code="$(gateway_exec curl -sS -o /dev/null -w '%{http_code}' --max-time 5 -X "${method}" \
+    -H 'Authorization: Bearer x' "http://127.0.0.1:8080/api/enrollment/register" || true)"
+  [[ "${code}" == "404" ]] ||
+    fail "the dashboard returned ${code} for ${method} /api/enrollment/register, want 404"
+done
+# In the tunnel, the dashboard port on the gateway tunnel IP goes to the
+# relay, which refuses the private destination.
+! agent_exec sh -lc "curl -sS --max-time 5 'http://${GATEWAY_TUNNEL_IP}:8080/info' 2>/dev/null" | dashboard_info ||
+  fail "the agent got the dashboard /info on the gateway tunnel IP ${GATEWAY_TUNNEL_IP}:8080"
+# The API Service serves only the enrollment routes.
+for path in /info /ca.crt /api/state /__login /; do
+  code="$(agent_exec curl -sS -o /dev/null -w '%{http_code}' --max-time 5 "http://clawpatrol-api.${GATEWAY_NS}.svc.cluster.local:8081${path}" || true)"
+  [[ "${code}" == "404" ]] ||
+    fail "clawpatrol-api returned ${code} for ${path}, want 404 from the enrollment listener"
+done
+# The dashboard port has no routable listener on the gateway Pod IP, and the
+# API Service does not expose it.
+GATEWAY_POD_IP="$("${KUBECTL[@]}" -n "${GATEWAY_NS}" get pod "${GATEWAY_POD}" -o jsonpath='{.status.podIP}')"
+for target in "${GATEWAY_POD_IP}:8080" "clawpatrol-api.${GATEWAY_NS}.svc.cluster.local:8080"; do
+  ! agent_exec sh -lc "curl -sS --max-time 5 'http://${target}/info' 2>/dev/null" | dashboard_info ||
+    fail "the agent got the dashboard /info on ${target}"
+done
+log "the agent reaches only the enrollment API; the dashboard is not reachable"
+
 log "checking enrolled peer row and WireGuard peer tables"
 gateway_exec sh -lc 'command -v sqlite3 >/dev/null'
 wait_until "enrolled peer row is present" 60 enrolled_present
@@ -676,7 +712,9 @@ fi
 
 log "deleting e2e pod and checking graceful deregistration"
 "${KUBECTL[@]}" -n "${AGENTS_NS}" delete pod "${E2E_POD}" --wait=true --timeout=60s
-wait_until "enrolled peer removed" 45 enrolled_absent ||
+# Shorter than the liveness window, so the bridge's DELETE through the
+# enrollment listener removes the peer, not the reaper.
+wait_until "enrolled peer removed" 15 enrolled_absent ||
   fail "enrolled peer ${PEER_IP} was not removed after a graceful delete"
 
 sqlite_query "SELECT count(*) FROM wg_peers WHERE ip = '${PEER_IP}';" | grep -qx '0'

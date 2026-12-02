@@ -93,7 +93,7 @@ patches:
       - { op: replace, path: /metadata/namespace, value: agents-e2e }
       - op: replace
         path: /spec/initContainers/0/args/1
-        value: --gateway-url=http://clawpatrol-api.clawpatrol-e2e.svc:8080
+        value: --gateway-url=http://clawpatrol-api.clawpatrol-e2e.svc:8081
       - op: replace
         path: /spec/initContainers/0/args/2
         value: --resolve=clawpatrol-api.clawpatrol-e2e.svc=10.96.200.20

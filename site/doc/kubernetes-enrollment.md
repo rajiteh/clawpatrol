@@ -16,8 +16,8 @@ This mode is for same-cluster deployments where:
 
 The deployment has three parts:
 
-- **Gateway pod:** Runs `clawpatrol gateway`, the dashboard/API, and the
-  userspace WireGuard server. It can create Kubernetes TokenReviews and read
+- **Gateway pod:** Runs `clawpatrol gateway`, the enrollment API, the
+  dashboard on loopback, and the userspace WireGuard server. It can create Kubernetes TokenReviews and read
   allowed agent Pods.
 - **Clawpatrol bridge:** Runs `clawpatrol bridge` as a restartable native
   sidecar under `initContainers`. It owns the projected token, the TUN device,
@@ -39,8 +39,10 @@ supported enrollment transport in v1.
 
 ```hcl
 gateway {
-  dashboard_listen = "0.0.0.0:8080"
-  state_dir        = "/opt/clawpatrol"
+  dashboard_listen              = "127.0.0.1:8080"
+  enrollment_listen             = "0.0.0.0:8081"
+  dashboard_deny_enrolled_peers = true
+  state_dir                     = "/opt/clawpatrol"
 
   wireguard {
     subnet_cidr = "10.55.0.0/24"
@@ -76,6 +78,10 @@ profile "default" {
 
 The enrollment configuration follows these rules:
 
+- **Dashboard isolation:** agents reach only `enrollment_listen`, which serves
+  the bridge's enrollment API. The dashboard stays on loopback, and enrolled
+  peers get no dashboard inside the tunnel. See "Keep agents away from the
+  dashboard".
 - **Authorizer:** The two block labels specify the authorizer type and instance
   name. Together, they form the `--authorizer <type>/<name>` value used by the
   bridge.
@@ -194,7 +200,7 @@ For production, set `--gateway-url` to the gateway's `public_url` behind a TLS
 ingress or load balancer that you operate:
 
 - The ingress must pass the `Authorization` header, POST and DELETE requests,
-  and request bodies to the gateway's `dashboard_listen` port.
+  and request bodies to the gateway's `enrollment_listen` port.
 - The bridge sends this traffic on the underlay, not through the tunnel, so
   the Pod network must reach the ingress address (an in-cluster ingress
   controller Service, or a load balancer that allows hairpin traffic). Allow
@@ -293,7 +299,7 @@ initContainers:
     image: ghcr.io/denoland/clawpatrol:latest
     args:
       - bridge
-      - --gateway-url=http://clawpatrol-api.clawpatrol.svc:8080
+      - --gateway-url=http://clawpatrol-api.clawpatrol.svc:8081
       - --authorizer=kubernetes_token_review/agents
       - --kubernetes-token-path=/var/run/secrets/tokens/clawpatrol-token
       - --env-out=/clawpatrol/env
@@ -399,9 +405,9 @@ The Kustomize example creates:
 - TokenReview and Pod-read RBAC, and
 - a restricted sample agent Pod with the bridge sidecar.
 
-Set the dashboard password before you apply the example. The gateway listens
-on `0.0.0.0:8080` for the enrollment API and the dashboard, and until a
-password exists the dashboard serves an open first-run form. The gateway sets
+Set the dashboard password before you apply the example. The dashboard
+listens on `127.0.0.1:8080` in the gateway Pod, and until a password exists it
+serves an open first-run form to anyone who reaches it. The gateway sets
 the password at startup from `--set-dashboard-password`, so pass it from a
 Secret in your overlay:
 
@@ -618,11 +624,11 @@ without DNS. The Kustomize component in
 does this:
 
 1. It pins the ClusterIPs of the gateway API Service `clawpatrol-api` (TCP
-   8080) and the WireGuard Service `clawpatrol-wg` (UDP 51820).
+   8081) and the WireGuard Service `clawpatrol-wg` (UDP 51820).
 2. It maps each Service name to its pinned address with the bridge flag
    `--resolve=<host>=<ip>`, one entry for each name. A name with a
    `--resolve` entry does not use DNS, at enrollment and at each reconnect.
-3. It adds an egress policy that allows only the gateway Pods on TCP 8080
+3. It adds an egress policy that allows only the gateway Pods on TCP 8081
    and UDP 51820.
 
 Add the component to an overlay of the base:
@@ -666,17 +672,58 @@ Review these points:
   types to their original destination.
 - **Gateway ports:** NetworkPolicy cannot tell the bridge from the workload,
   because both use the Pod IP. The workload can also reach the gateway Pods
-  on the two allowed ports: the dashboard, behind its password, and the
-  register endpoint, which needs a token.
+  on the two allowed ports: the enrollment API, which needs a token, and the
+  WireGuard endpoint. The dashboard is not on either port.
 
 ### Restrict gateway ingress (recommended)
 
 Limit who can reach the gateway with a NetworkPolicy that permits only the
-agent namespace on the gateway API (TCP 8080) and the WireGuard endpoint
+agent namespace on the enrollment API (TCP 8081) and the WireGuard endpoint
 (UDP 51820). A ready-to-adapt example is
 [`examples/kubernetes/gateway-ingress-networkpolicy.yaml`](https://github.com/denoland/clawpatrol/blob/main/examples/kubernetes/gateway-ingress-networkpolicy.yaml).
-Agent pods still reach the dashboard on the same port, so keep the dashboard
-password set.
+Keep the dashboard password set: it is the barrier for anyone who reaches
+the dashboard listener.
+
+### Keep agents away from the dashboard
+
+The example keeps the agent away from the dashboard on both paths that could
+reach it. It uses two gateway settings. Both are off by default, so set them
+in your own config:
+
+- **`enrollment_listen = "0.0.0.0:8081"`:** a second HTTP server that serves
+  only the three requests the bridge sends: `POST` and `DELETE
+  /api/enrollment/register`, and `GET /api/env-pushdown`. Every other path
+  returns 404. With it set, workloads register only there: the dashboard
+  returns 404 for `/api/enrollment/register`, and `dashboard_listen` can be
+  loopback-only, so the agent egress policy allows only the enrollment port.
+  The dashboard keeps `/api/env-pushdown`, which `clawpatrol join` devices
+  use. A change needs a restart.
+- **`dashboard_deny_enrolled_peers = true`:** without it, the gateway serves
+  the dashboard in the tunnel on the dashboard port for any destination IP,
+  to every peer. With it, an enrolled workload peer's connections to that
+  port go to the relay, like any other port, and the relay applies the
+  normal destination policy. Devices onboarded with `clawpatrol join` still
+  get the dashboard. A config reload applies it.
+
+The manifests match: the gateway container exposes only `enrollment` (TCP
+8081) and WireGuard, the `clawpatrol-api` Service exposes port 8081, the
+bridge uses `--gateway-url=http://clawpatrol-api.clawpatrol.svc:8081`, and
+the egress policies allow TCP 8081.
+
+Operators reach the dashboard from outside the Pod network:
+
+- `kubectl -n clawpatrol port-forward pod/clawpatrol-gateway-0 8080`, then
+  open `http://127.0.0.1:8080`, or
+- an authenticating proxy as a sidecar in the gateway Pod that forwards to
+  `127.0.0.1:8080`, exposed on its own Service that agents cannot reach.
+
+Do not put the gateway's own Service or Pod addresses in
+`defaults.relay_allow_cidrs`. The relay dials from the gateway Pod, so with
+such an entry an agent can reach any non-loopback gateway listener through
+the tunnel. `defaults.relay_destinations = "any"`, or a loopback range in
+`relay_allow_cidrs`, lets the agent reach the loopback dashboard the same way.
+Keep `relay_destinations` at its default, and narrow `relay_allow_cidrs` to the
+ranges the agents need.
 
 ## Local e2e
 
@@ -687,8 +734,9 @@ The repository includes a kind-based validation flow:
 ```
 
 It builds the current workspace image, deploys the Kustomize example with the
-lockdown component, checks the restricted agent contract and tunneled traffic,
-exercises reaping and in-process recovery, and verifies cleanup.
+lockdown component, checks the restricted agent contract and tunneled
+traffic, checks that the agent cannot reach the dashboard, exercises reaping
+and in-process recovery, and verifies cleanup.
 
 ## Limitations
 
