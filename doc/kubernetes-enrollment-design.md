@@ -39,7 +39,8 @@ Its build output contains:
 
 Validation requires an audience, at least one complete match, and declared
 profiles. Gateway-level validation also requires a `wireguard` block whenever
-an enrollment block exists.
+an enrollment block exists, and a routable enrollment listener:
+`enrollment_listen` when set, else `dashboard_listen`.
 
 [`internal/config/k8s_compile.go`](../internal/config/k8s_compile.go) lowers
 the plugin body into `CompiledK8sEnrollment` and indexes authorizers by
@@ -274,6 +275,48 @@ It then:
 The dedicated dashboard endpoint `/api/enrollment/peers` exposes the same
 operator view.
 
+## Dashboard isolation
+
+The bridge sends three HTTP requests to the gateway over its life, all on
+the underlay through its fwmark-marked client, all with a Bearer token:
+
+- `POST /api/enrollment/register` with the ServiceAccount token, at start and
+  at each re-enrollment;
+- `GET /api/env-pushdown` with the peer API token, once after the first
+  working tunnel; and
+- `DELETE /api/enrollment/register` with the peer API token, on SIGTERM.
+
+It gets the CA in the register response and does not use `/info`, `/ca.crt`
+or any dashboard route.
+
+The WireGuard forwarder has no local listeners. `tcpDispatch` picks a handler
+by destination port, so it serves the dashboard mux on the dashboard port for
+any destination IP. This lets a device that joined with `clawpatrol join`,
+whose default route is the tunnel, reach the public gateway URL. Enrolled
+workloads get the same mux unless the operator turns it off:
+
+- `dashboard_deny_enrolled_peers`: `tunnelDashboardAllowed` maps the source
+  address to the canonical peer IP (`fd77::` to IPv4) and reads
+  `wg_peers.enrolled` for it on each new connection to the dashboard port.
+  An enrolled peer falls through to `tryDirectIPConn` and `wgRelay`. A lookup
+  error denies. The setting is read from the live config, so a reload
+  applies it.
+- `enrollment_listen`: a second HTTP server whose handler,
+  `enrollmentOnlyHandler`, passes only the three requests above to a full web
+  handler and returns 404 for all others. The three routes are
+  `authSelfAuthenticating`, so the CSRF and auth gates pass them without a
+  dashboard password. When it is set, the routable-listener check in
+  `validateEnrollmentGateway` applies to it, and `dashboard_listen` can be
+  loopback-only. `newDashboardMux` then returns 404 for the register path on
+  every dashboard listener (`dashboard_listen`, WireGuard, tsnet), so
+  registration has one entry point. `GET /api/env-pushdown` stays on the
+  dashboard, because joined devices fetch it there.
+
+Both settings are off by default. The Kubernetes example sets both, with
+`dashboard_listen` on loopback and the `clawpatrol-api` Service on the
+enrollment port. The dashboard port in the tunnel stays
+`portOf(dashboard_listen)`; there is no in-tunnel enrollment listener.
+
 ## Tests
 
 Focused unit coverage lives in:
@@ -288,11 +331,15 @@ Focused unit coverage lives in:
 - [`bridge_test.go`](../cmd/clawpatrol/bridge_test.go): bridge flag and
   authorizer parsing;
 - [`bridge_watchdog_test.go`](../cmd/clawpatrol/bridge_watchdog_test.go): receive
-  progress, probes, escalation, and disabled recovery; and
+  progress, probes, escalation, and disabled recovery;
+- [`dashboard_isolation_test.go`](../cmd/clawpatrol/dashboard_isolation_test.go):
+  the in-tunnel dashboard decision and the enrollment-only handler;
 - [`internal/config/compile_test.go`](../internal/config/compile_test.go):
-  enrollment validation and liveness compilation.
+  enrollment validation and liveness compilation; and
+- [`internal/config/dashboard_isolation_test.go`](../internal/config/dashboard_isolation_test.go):
+  parsing and validation of the two dashboard isolation settings.
 
 The kind-based
 [`kubernetes-wireguard-e2e.sh`](../e2e/kubernetes-wireguard-e2e.sh) validates
-the explicit Pod contract, tunneled traffic, liveness, in-process recovery,
-fail-closed routing, and cleanup.
+the explicit Pod contract, tunneled traffic, dashboard isolation, liveness,
+in-process recovery, fail-closed routing, and cleanup.

@@ -272,9 +272,11 @@ func validateTunnelSplitCIDRs(gw *Gateway) hcl.Diagnostics {
 // validateEnrollmentGateway enforces the cross-block invariants of workload
 // enrollment: it provisions WireGuard peers, so a `wireguard { ... }`
 // data-plane block must be declared, and an unenrolled workload registers
-// over the dashboard listener, so `dashboard_listen` must not be unset or
-// loopback-only. Mirrors how the OIDC enrollment plugin validates
-// gateway-level preconditions after per-block decode.
+// over the enrollment listener before it has a tunnel, so that listener must
+// not be unset or loopback-only. The enrollment listener is
+// `enrollment_listen` when set, else `dashboard_listen`. Mirrors how the OIDC
+// enrollment plugin validates gateway-level preconditions after per-block
+// decode.
 func validateEnrollmentGateway(gw *Gateway) hcl.Diagnostics {
 	if gw == nil || gw.Policy == nil || len(gw.Policy.Enrollments) == 0 {
 		return nil
@@ -286,32 +288,42 @@ func validateEnrollmentGateway(gw *Gateway) hcl.Diagnostics {
 			Detail:   "`enrollment` provisions WireGuard peers; declare a `wireguard { ... }` block for the data plane.",
 		}}
 	}
-	if reason := enrollmentListenerProblem(gw.Settings.DashboardListen); reason != "" {
+	if listen := gw.Settings.EnrollmentListen; listen != "" {
+		if reason := enrollmentListenerProblem("enrollment_listen", listen); reason != "" {
+			return hcl.Diagnostics{&hcl.Diagnostic{
+				Severity: hcl.DiagError,
+				Summary:  "enrollment requires a routable enrollment_listen",
+				Detail:   fmt.Sprintf("Workloads register over the enrollment listener before they have a tunnel, but %s. Set `enrollment_listen` to an address they can reach, for example \"0.0.0.0:8081\".", reason),
+			}}
+		}
+		return validateTunnelSplitCIDRs(gw)
+	}
+	if reason := enrollmentListenerProblem("dashboard_listen", gw.Settings.DashboardListen); reason != "" {
 		return hcl.Diagnostics{&hcl.Diagnostic{
 			Severity: hcl.DiagError,
 			Summary:  "enrollment requires a routable dashboard_listen",
-			Detail:   fmt.Sprintf("Workloads register over the dashboard listener before they have a tunnel, but %s. Set `dashboard_listen` to an address they can reach, for example \"0.0.0.0:8080\".", reason),
+			Detail:   fmt.Sprintf("Workloads register over the dashboard listener before they have a tunnel, but %s. Set `dashboard_listen` to an address they can reach, for example \"0.0.0.0:8080\", or set `enrollment_listen` to serve only the enrollment API on its own address.", reason),
 		}}
 	}
 	return validateTunnelSplitCIDRs(gw)
 }
 
-// enrollmentListenerProblem returns why listen cannot accept registrations
-// from workloads, or "" when it can. A hostname other than localhost is
-// accepted; it resolves at startup.
-func enrollmentListenerProblem(listen string) string {
+// enrollmentListenerProblem returns why listen, the value of attribute attr,
+// cannot accept registrations from workloads, or "" when it can. A hostname
+// other than localhost is accepted; it resolves at startup.
+func enrollmentListenerProblem(attr, listen string) string {
 	if strings.TrimSpace(listen) == "" {
-		return "`dashboard_listen` is not set"
+		return fmt.Sprintf("`%s` is not set", attr)
 	}
 	host, _, err := net.SplitHostPort(listen)
 	if err != nil {
-		return fmt.Sprintf("`dashboard_listen` %q is not a host:port address", listen)
+		return fmt.Sprintf("`%s` %q is not a host:port address", attr, listen)
 	}
 	if strings.EqualFold(host, "localhost") {
-		return fmt.Sprintf("`dashboard_listen` %q is loopback-only", listen)
+		return fmt.Sprintf("`%s` %q is loopback-only", attr, listen)
 	}
 	if ip, err := netip.ParseAddr(host); err == nil && ip.IsLoopback() {
-		return fmt.Sprintf("`dashboard_listen` %q is loopback-only", listen)
+		return fmt.Sprintf("`%s` %q is loopback-only", attr, listen)
 	}
 	return ""
 }

@@ -3,9 +3,11 @@ package config
 import (
 	"fmt"
 	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -142,6 +144,25 @@ type GatewaySettings struct {
 	// address to expose the dashboard off-host (the same mux is also
 	// served on the WG netstack / tsnet stack at this port).
 	DashboardListen string `hcl:"dashboard_listen,optional"`
+
+	// DashboardDenyEnrolledPeers stops the gateway from serving the
+	// dashboard inside the WireGuard tunnel to enrolled workload peers.
+	// Their connections to the dashboard port go to the normal relay
+	// path, like any other port. Durable devices (`clawpatrol join`)
+	// still get the dashboard. A config reload applies it. Default
+	// false: every peer gets it.
+	DashboardDenyEnrolledPeers bool `hcl:"dashboard_deny_enrolled_peers,optional"`
+
+	// EnrollmentListen is the bind address for a second HTTP server
+	// that serves only the requests a `clawpatrol bridge` sends:
+	// register, deregister and env pushdown. Every other path returns
+	// 404. When set, workloads register only here: the dashboard returns
+	// 404 for the register path, and `dashboard_listen` may be
+	// loopback-only. Env pushdown is not enrollment-specific, so it
+	// stays on the dashboard for joined devices. Default unset:
+	// workloads register on `dashboard_listen`. Changing it requires a
+	// restart.
+	EnrollmentListen string `hcl:"enrollment_listen,optional"`
 
 	// DashboardHosts are additional Host header values the dashboard
 	// answers for, beyond the ones the gateway derives from itself: any
@@ -499,6 +520,16 @@ func (g *Gateway) SetPublicURL(s string) {
 // DashboardListen returns the configured dashboard HTTP bind
 // address, or empty string when unset.
 func (g *Gateway) DashboardListen() string { return g.settings().DashboardListen }
+
+// DashboardDenyEnrolledPeers reports whether enrolled workload peers
+// are refused the in-tunnel dashboard.
+func (g *Gateway) DashboardDenyEnrolledPeers() bool {
+	return g != nil && g.Settings != nil && g.Settings.DashboardDenyEnrolledPeers
+}
+
+// EnrollmentListen returns the enrollment-only HTTP bind address, or
+// empty string when unset.
+func (g *Gateway) EnrollmentListen() string { return g.settings().EnrollmentListen }
 
 // DashboardHosts returns the operator-declared extra Host values the
 // dashboard answers for.
@@ -1189,6 +1220,28 @@ func validateOperational(gw *Gateway) hcl.Diagnostics {
 			Summary:  "No transport enabled",
 			Detail:   "Declare at least one of `wireguard { ... }` or `tailscale { ... }` inside the `gateway { ... }` block. Block presence selects the transport; both may be enabled simultaneously.",
 		})
+	}
+
+	if listen := gw.Settings.EnrollmentListen; listen != "" {
+		if _, port, err := net.SplitHostPort(listen); err != nil {
+			diags = append(diags, &hcl.Diagnostic{
+				Severity: hcl.DiagError,
+				Summary:  "Invalid enrollment_listen",
+				Detail:   fmt.Sprintf("enrollment_listen = %q is not a host:port address.", listen),
+			})
+		} else if n, perr := strconv.Atoi(port); perr != nil || n < 1 || n > 65535 {
+			diags = append(diags, &hcl.Diagnostic{
+				Severity: hcl.DiagError,
+				Summary:  "Invalid enrollment_listen",
+				Detail:   fmt.Sprintf("enrollment_listen = %q has no valid port (1-65535).", listen),
+			})
+		} else if listensOverlap(listen, gw.Settings.DashboardListen) {
+			diags = append(diags, &hcl.Diagnostic{
+				Severity: hcl.DiagError,
+				Summary:  "Invalid enrollment_listen",
+				Detail:   fmt.Sprintf("enrollment_listen = %q overlaps dashboard_listen = %q; use a different port.", listen, gw.Settings.DashboardListen),
+			})
+		}
 	}
 
 	if gw.IsWireGuardEnabled() {
@@ -1969,4 +2022,26 @@ func decodeProfileCredEntry(profile string, v cty.Value, rng *hcl.Range) profile
 		out.disambig = nil
 	}
 	return out
+}
+
+// listensOverlap reports whether two host:port bind addresses cannot both be
+// bound: the ports match and the hosts are equal or one is a wildcard.
+// An empty or malformed b never overlaps.
+func listensOverlap(a, b string) bool {
+	ha, pa, err := net.SplitHostPort(a)
+	if err != nil {
+		return false
+	}
+	hb, pb, err := net.SplitHostPort(b)
+	if err != nil || pa != pb {
+		return false
+	}
+	wildcard := func(h string) bool {
+		if h == "" {
+			return true
+		}
+		ip, err := netip.ParseAddr(h)
+		return err == nil && ip.IsUnspecified()
+	}
+	return wildcard(ha) || wildcard(hb) || strings.EqualFold(ha, hb)
 }

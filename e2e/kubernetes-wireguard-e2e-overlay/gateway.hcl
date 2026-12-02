@@ -3,8 +3,10 @@
 # enrollment + liveness reaping quickly. The overlay mounts this in place
 # of the base config via a configMapGenerator with `behavior: replace`.
 gateway {
-  dashboard_listen = "0.0.0.0:8080"
-  state_dir        = "/opt/clawpatrol"
+  dashboard_listen              = "127.0.0.1:8080"
+  enrollment_listen             = "0.0.0.0:8081"
+  dashboard_deny_enrolled_peers = true
+  state_dir                     = "/opt/clawpatrol"
 
   wireguard {
     subnet_cidr = "10.55.0.0/24"

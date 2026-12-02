@@ -18,8 +18,8 @@
 #     authorizer, and the gateway needs Pod-read RBAC in the target namespace.
 #
 # Gateway and enrollment:
-#   - Gateway URL: `http://clawpatrol-api.clawpatrol.svc:8080`, assuming
-#     Service `clawpatrol-api` in namespace `clawpatrol` on port 8080.
+#   - Gateway URL: `http://clawpatrol-api.clawpatrol.svc:8081`, assuming
+#     Service `clawpatrol-api` in namespace `clawpatrol` on port 8081.
 #   - With the lockdown component (../lockdown), uncomment the two
 #     `--resolve` arguments in both mutations below.
 #   - Authorizer: `kubernetes_token_review/agents`.
@@ -196,7 +196,7 @@ spec:
                 "imagePullPolicy": dyn("IfNotPresent"),
                 "args": dyn([
                   "bridge",
-                  "--gateway-url=http://clawpatrol-api.clawpatrol.svc:8080",
+                  "--gateway-url=http://clawpatrol-api.clawpatrol.svc:8081",
                   // With the lockdown component (../lockdown), map the gateway
                   // names to their pinned ClusterIPs so the bridge needs no DNS:
                   // "--resolve=clawpatrol-api.clawpatrol.svc=10.96.100.10",
@@ -276,7 +276,7 @@ spec:
                 "imagePullPolicy": dyn("IfNotPresent"),
                 "args": dyn([
                   "bridge",
-                  "--gateway-url=http://clawpatrol-api.clawpatrol.svc:8080",
+                  "--gateway-url=http://clawpatrol-api.clawpatrol.svc:8081",
                   // With the lockdown component (../lockdown), map the gateway
                   // names to their pinned ClusterIPs so the bridge needs no DNS:
                   // "--resolve=clawpatrol-api.clawpatrol.svc=10.96.100.10",

@@ -159,6 +159,9 @@ dashboard on its own overlay network as well.
 The in-tunnel forwarder routes any connection to the dashboard port
 on the gateway's WG IP to the dashboard, so joined devices reach
 `http://<gateway-wg-ip>:8080` with nothing extra configured.
+Set `dashboard_deny_enrolled_peers = true` to refuse it to Kubernetes
+workload peers (see
+[Kubernetes Enrollment](kubernetes-enrollment.md#keep-agents-away-from-the-dashboard)).
 `dashboard_listen` only controls who can reach the dashboard from
 **outside** the tunnel:
 

@@ -1,9 +1,8 @@
 # Recommended (defense-in-depth) ingress NetworkPolicy for the gateway.
 #
 # This is NOT part of the default Kustomization base. The example gateway
-# listens on 0.0.0.0:8080 for the enrollment API and the dashboard, and until
-# a dashboard password is set the dashboard serves an open first-run
-# set-password form. This policy limits who can reach the gateway at all. Set
+# serves the enrollment API on 0.0.0.0:8081 and keeps the dashboard on
+# 127.0.0.1:8080. This policy limits who can reach the gateway at all. Set
 # the dashboard password before you apply the base (see "Deploy the example"
 # in site/doc/kubernetes-enrollment.md).
 #
@@ -18,8 +17,8 @@
 # Allowed clients:
 #   - Agent namespace: `agents`, selected through the standard
 #     `kubernetes.io/metadata.name` namespace label.
-#   - Gateway API and dashboard: TCP 8080. Agent pods need it to enroll, so
-#     they can also reach the dashboard. Keep the dashboard password set.
+#   - Gateway enrollment API: TCP 8081. Agent pods need it to enroll. It
+#     serves only the enrollment routes, not the dashboard.
 #   - WireGuard endpoint: UDP 51820.
 #   - If agents reach the gateway through an ingress controller or load
 #     balancer (for example the gateway public_url behind TLS), add a rule for
@@ -51,6 +50,6 @@ spec:
               kubernetes.io/metadata.name: agents
       ports:
         - protocol: TCP
-          port: 8080
+          port: 8081
         - protocol: UDP
           port: 51820
