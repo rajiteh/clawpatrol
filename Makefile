@@ -1,4 +1,4 @@
-.PHONY: build release dashboard test fmt fmt-check lint go-lint dashboard-lint validate-examples e2e clean install
+.PHONY: build release dashboard test fmt fmt-check lint go-lint dashboard-lint validate-examples validate-e2e-overlay e2e clean install
 
 build: dashboard
 	go build -o clawpatrol ./cmd/clawpatrol
@@ -7,12 +7,27 @@ build: dashboard
 # are the source of truth for the Kubernetes ConfigMaps (generated via
 # kustomize configMapGenerator), so validating them keeps "what CI checks"
 # equal to "what deploys" — not just a standalone sample.
+#
+# The e2e overlay config is a set of fragments. It is validated as the two
+# directories the e2e script loads: base, and base with the secrets check.
+E2E_OVERLAY := e2e/kubernetes-wireguard-e2e-overlay
 validate-examples: dashboard
 	@set -e; bin="$$(mktemp)"; trap 'rm -f "$$bin"' EXIT; \
 	go build -o "$$bin" ./cmd/clawpatrol; \
-	git ls-files '*.hcl' | grep -E '^(examples|e2e)/' | while read -r f; do \
+	git ls-files '*.hcl' | grep -E '^(examples|e2e)/' | grep -v '^$(E2E_OVERLAY)/' | while read -r f; do \
 		echo "validate $$f"; "$$bin" validate "$$f"; \
-	done
+	done; \
+	$(MAKE) --no-print-directory validate-e2e-overlay BIN="$$bin"
+
+validate-e2e-overlay:
+	@set -e; d="$$(mktemp -d)"; \
+	trap 'rm -f "$$d"/base/*.hcl "$$d"/secrets/*.hcl "$$d"/secrets/ca.crt; rmdir "$$d"/base "$$d"/secrets "$$d"' EXIT; \
+	mkdir "$$d/base" "$$d/secrets"; \
+	cp $(E2E_OVERLAY)/gateway.hcl $(E2E_OVERLAY)/profile.hcl "$$d/base/"; \
+	cp $(E2E_OVERLAY)/gateway.hcl $(E2E_OVERLAY)/secrets/secrets.hcl "$$d/secrets/"; \
+	echo placeholder > "$$d/secrets/ca.crt"; \
+	echo "validate $(E2E_OVERLAY) (base)"; "$(BIN)" validate "$$d/base"; \
+	echo "validate $(E2E_OVERLAY) (secrets)"; "$(BIN)" validate "$$d/secrets"
 
 # e2e drives the Kubernetes WireGuard enrollment flow against a local kind
 # cluster (see e2e/kubernetes-wireguard-e2e.sh for prerequisites + knobs).
