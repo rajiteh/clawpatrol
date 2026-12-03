@@ -245,6 +245,30 @@ type GatewaySettings struct {
 	// Tailscale control plane (OAuth key minting, exit-node routing).
 	// Both transports may be enabled simultaneously.
 	Tailscale *TailscaleBlock `hcl:"tailscale,block"`
+
+	// Secrets sets options for the secret sources that credential
+	// `secret` blocks read. Optional: every field has a default.
+	Secrets *SecretsBlock `hcl:"secrets,block"`
+}
+
+// SecretsBlock is the body of the `secrets { ... }` sub-block inside
+// `gateway { ... }`.
+type SecretsBlock struct {
+	// Kubernetes sets options for credentials that have a
+	// `secret "kubernetes"` block.
+	Kubernetes *KubernetesSecretsBlock `hcl:"kubernetes,block"`
+}
+
+// KubernetesSecretsDefaultRefresh is the default interval between two
+// reads of the referenced Kubernetes Secrets.
+const KubernetesSecretsDefaultRefresh = 30 * time.Second
+
+// KubernetesSecretsBlock is the body of `secrets { kubernetes { ... } }`.
+type KubernetesSecretsBlock struct {
+	// RefreshInterval is the time between two reads of each Secret that
+	// a credential references. time.ParseDuration format. Default 30s.
+	// Minimum 1s.
+	RefreshInterval string `hcl:"refresh_interval,optional"`
 }
 
 // GenAITelemetryBlock is the body of the `genai_telemetry { ... }`
@@ -548,6 +572,20 @@ func (g *Gateway) DashboardSessionTTL() string { return g.settings().DashboardSe
 // Resolver returns the explicit DNS resolver address, or empty.
 func (g *Gateway) Resolver() string { return g.settings().Resolver }
 
+// KubernetesSecretsRefresh returns the interval between two reads of the
+// Kubernetes Secrets that credentials reference.
+func (g *Gateway) KubernetesSecretsRefresh() time.Duration {
+	s := g.settings().Secrets
+	if s == nil || s.Kubernetes == nil || s.Kubernetes.RefreshInterval == "" {
+		return KubernetesSecretsDefaultRefresh
+	}
+	d, err := time.ParseDuration(s.Kubernetes.RefreshInterval)
+	if err != nil || d < time.Second {
+		return KubernetesSecretsDefaultRefresh
+	}
+	return d
+}
+
 // LogPath returns the configured log file path, or empty.
 func (g *Gateway) LogPath() string { return g.settings().LogPath }
 
@@ -686,6 +724,9 @@ type FrameworkAttrs struct {
 	Refs     map[string]string
 	RefLists map[string][]string
 	Strings  map[string]string
+	// Secret is the credential's `secret "<source>" { ... }` block, or
+	// nil when the block is absent. Only credentials carry it.
+	Secret *CredentialSecretRef
 }
 
 // Ref returns the resolved reference for the named framework attr,
@@ -1256,6 +1297,20 @@ func validateOperational(gw *Gateway) hcl.Diagnostics {
 
 	diags = append(diags, validateLimits(gw.Settings.Limits)...)
 
+	if s := gw.Settings.Secrets; s != nil && s.Kubernetes != nil && s.Kubernetes.RefreshInterval != "" {
+		d, err := time.ParseDuration(s.Kubernetes.RefreshInterval)
+		if err == nil && d < time.Second {
+			err = fmt.Errorf("must be at least 1s")
+		}
+		if err != nil {
+			diags = append(diags, &hcl.Diagnostic{
+				Severity: hcl.DiagError,
+				Summary:  "Invalid secrets.kubernetes.refresh_interval",
+				Detail:   fmt.Sprintf("refresh_interval = %q: %v. Use a time.ParseDuration string like \"30s\" or \"5m\".", s.Kubernetes.RefreshInterval, err),
+			})
+		}
+	}
+
 	return diags
 }
 
@@ -1510,6 +1565,7 @@ func decodePolicyBlocks(p *Policy, table *SymbolTable, evalCtx *hcl.EvalContext,
 	}
 
 	diags = append(diags, validateCredentialBindings(p)...)
+	diags = append(diags, validateCredentialSecretRefs(p)...)
 	diags = append(diags, validateProfileDisambiguators(p, table)...)
 
 	_ = configDir // file-include resolution will use this in a follow-up

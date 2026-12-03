@@ -300,7 +300,7 @@ profile "default" {
 		certs:   certs,
 		sink:    sink,
 		hitl:    newHITLRegistry(sink),
-		secrets: newGatewaySecretStore(db, nil),
+		secrets: newGatewaySecretStore(db, nil, nil),
 	}
 	g.cfg.Store(gw)
 	g.policy.Store(policy)

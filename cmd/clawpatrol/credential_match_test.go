@@ -186,7 +186,7 @@ func newCredentialMatchHarness(t *testing.T, policyHCL, endpointName string) *cr
 		certs:   certs,
 		sink:    sink,
 		hitl:    newHITLRegistry(sink),
-		secrets: newGatewaySecretStore(db, nil),
+		secrets: newGatewaySecretStore(db, nil, nil),
 		onboard: newOnboardRegistry(),
 	}
 	g.cfg.Store(gw)

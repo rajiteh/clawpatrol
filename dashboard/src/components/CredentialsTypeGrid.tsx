@@ -17,7 +17,7 @@ import {
   credentialCategory,
   credentialTypeLabel,
 } from "../lib/credentialLabels";
-import { expiryLabel } from "../lib/format";
+import { expiryLabel, sourceLabel, sourceStatus } from "../lib/format";
 import { CredentialSecretsModal } from "./CredentialSecretsModal";
 import { IntegrationIcon } from "./Logos";
 import { Tag } from "./Tag";
@@ -412,10 +412,13 @@ function DetailsRow({
   // tokens stored: keep the disconnect affordance so they can be
   // dropped, not only overwritten by a fresh flow.
   const needsReauth = !!i.needs_reauth;
-  const canConnect = !connected && (i.has_oauth || hasSlots || i.has_tailscale_auth);
-  const canDisconnect = connected || canReset || verifyFailed || needsReauth || !!i.refresh_error;
-  const status = rowStatus(i, connected, hasSlots);
-  const subtitle = rowSubtitle(i, connected);
+  // A credential that reads a Kubernetes Secret is read-only here.
+  const readOnly = !!i.source;
+  const canConnect = !readOnly && !connected && (i.has_oauth || hasSlots || i.has_tailscale_auth);
+  const canDisconnect =
+    !readOnly && (connected || canReset || verifyFailed || needsReauth || !!i.refresh_error);
+  const status = sourceStatus(i, connected) || rowStatus(i, connected, hasSlots);
+  const subtitle = sourceLabel(i) || rowSubtitle(i, connected);
   const profiles = i.profiles ?? [];
   const endpoints = i.endpoints ?? [];
   const cfg = i.config ?? {};
@@ -455,7 +458,7 @@ function DetailsRow({
             Connect
           </button>
         )}
-        {connected && hasSlots && (
+        {connected && hasSlots && !readOnly && (
           <button
             onClick={onEdit}
             className="text-text hover:text-rust-700 underline underline-offset-2 ml-3"
