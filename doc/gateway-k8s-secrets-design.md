@@ -214,8 +214,9 @@ selector, and handling for `410 Gone`.
 
 The gateway gets a `/readyz` endpoint on the dashboard listener. It returns
 `200` when the first scan is complete, or when no credential has a `secret`
-block. Otherwise it returns `503` and names the Secrets that are not fetched.
-The example gateway manifest adds a `readinessProbe` for it.
+block. Otherwise it returns `503`. The route needs no login, so the body does
+not name Secrets; the gateway log names each Secret that it cannot read. The
+example gateway manifest adds a `readinessProbe` for it.
 
 With one gateway replica, a scan that does not complete (for example, a
 missing Role) keeps the Service without endpoints. With a rolling update, the
@@ -227,8 +228,8 @@ The gateway has `inClusterK8sClient`
 ([`cmd/clawpatrol/enrollment.go`](../cmd/clawpatrol/enrollment.go)). It is a
 small REST client that reads the ServiceAccount token on each request. Today
 the gateway builds it only for Kubernetes enrollment. The new code builds it
-when either feature needs it, shares one instance, and adds a `getSecret`
-method. There is no client-go dependency (see
+when either feature needs it (`sharedK8sClient`), shares one instance, and
+adds a `getSecret` method. There is no client-go dependency (see
 [`binary-size.md`](binary-size.md)).
 
 ### RBAC
@@ -258,14 +259,16 @@ in the namespace.
 
 ### Dashboard
 
-- `credentialSlotPresence` (used in `agents.go` and
-  `tailscale_dashboard.go`) reports slots from the snapshot for credentials
-  that have a `secret` block.
+- The status row (`agents.go`) reports slots from the snapshot for
+  credentials that have a `secret` block. The Tailscale card is not affected,
+  because the loader rejects the block on Tailscale credentials.
 - Such a credential shows its source (`Kubernetes Secret <namespace>/<name>`),
   its filled slots, and the age of its value. The dashboard never shows
   values.
 - The connect endpoint (`web.go`) returns 409 for a credential that has a
-  `secret` block. The form is read-only.
+  `secret` block. The dashboard shows the credential as read-only.
+- The clear endpoint still works. It removes only the unused stored value
+  and keeps the verification result for the Secret value.
 - When a Secret value changes, the gateway runs `CredentialVerifier` if the
   type implements it, and stores the result as it does after a paste.
 - The "not configured" log line in `main.go` names the Secret for a
@@ -297,23 +300,29 @@ in the namespace.
 
 ## Implementation touch points
 
-- `internal/config/framework.go`, `plugin.go`: block support in the framework
-  extraction, so every credential type accepts `secret` without changes to
-  the plugin. Today the framework extracts only attributes.
+- `internal/config/secret_ref.go` (new), `framework.go`: the `secret` block in
+  the framework extraction, so every credential type accepts it without
+  changes to the plugin, and its validation against `SecretSlots()`.
 - `internal/config/emit.go`, `dump.go`: emit and dump the `secret` block.
 - `internal/config/extplugin/register.go`: reserve `secret` for external
   credential schemas.
 - `internal/config/config.go`: the `secrets` gateway block and validation.
   Regenerate the generated config reference (CI checks it).
-- `cmd/clawpatrol/secrets_k8s.go` (new): snapshot, refresher, mapping from
-  Secret to `runtime.Secret` with `Kind: "kubernetes"`.
-- `cmd/clawpatrol/web.go`: the `/readyz` endpoint.
-- `cmd/clawpatrol/enrollment.go`: shared client and `getSecret`.
+- `internal/tools/docgen`: the credential `secret` block in the generated
+  reference.
+- `cmd/clawpatrol/secrets_k8s.go` (new): `getSecret`, snapshot, refresher,
+  mapping from Secret to `runtime.Secret` with `Kind: "kubernetes"`, and the
+  verification after a change.
+- `cmd/clawpatrol/enrollment.go`: the shared client.
 - `cmd/clawpatrol/secrets.go`: the lookup change.
-- `cmd/clawpatrol/agents.go`, `tailscale_dashboard.go`, `web.go`: dashboard
-  changes above.
-- `examples/kubernetes/`: the Role, RoleBinding, and sample ExternalSecrets.
-- `site/doc/credentials.md`: an operator section.
+- `cmd/clawpatrol/main.go`: start, reload, and the "not configured" log line.
+- `cmd/clawpatrol/agents.go`, `web.go`: dashboard changes above and the
+  `/readyz` endpoint.
+- `dashboard/src`: the read-only display.
+- `examples/kubernetes/`: the Role, RoleBinding, sample ExternalSecrets, and
+  the readiness probe.
+- `site/doc/credentials.md`: an operator section. `site/doc/security-model.md`:
+  `/readyz` in the public routes.
 
 ## Tests
 
