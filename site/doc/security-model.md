@@ -421,7 +421,7 @@ Treat the comment block at that call site as load-bearing.
 
 ### Out of band
 
-`/api/onboard/{start,poll,claim}`, `/info`, `/ca.crt`, and the
+`/api/onboard/{start,poll,claim}`, `/info`, `/ca.crt`, `/readyz`, and the
 plugin webhook prefix (`/api/cred/...`) are intentionally
 reachable without the dashboard password — they carry their own
 auth (signed onboarding handshake; webhook signature header) or
