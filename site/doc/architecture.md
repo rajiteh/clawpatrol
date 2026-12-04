@@ -338,10 +338,12 @@ survive restart.
 The gateway runs an in-process DNS responder on UDP/TCP `:53`. The
 WG netstack delivers all DNS queries here regardless of the
 agent’s resolver setting (any port-53 datagram reaches the
-gateway). For VIP-bound hostnames it returns the allocated VIP;
-for everything else it forwards the query to the upstream resolver
-and returns the real A/AAAA verbatim, so unrelated traffic flows
-unchanged.
+gateway). For VIP-bound hostnames it returns the allocated VIP.
+For any other A or AAAA query, the gateway resolves the name with
+its own resolver and builds the answer itself, so unrelated traffic
+flows unchanged. Other record types go to the resolver the agent
+asked, but only when the relay may dial that address. HTTPS and SVCB
+queries get an empty answer.
 
 When the agent dials the VIP, the WG forwarder routes any port on
 that IP into the matching endpoint runtime, which recovers the
