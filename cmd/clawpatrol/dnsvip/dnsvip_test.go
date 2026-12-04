@@ -8,6 +8,7 @@ import (
 	"net/netip"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/miekg/dns"
@@ -867,5 +868,96 @@ func TestSynthNodataWhenAddressesDontMatchFamily(t *testing.T) {
 	}
 	if findSOA(resp) == nil {
 		t.Error("wrong-family NODATA must carry an SOA")
+	}
+}
+
+// TestRelayCheckGatesOtherTypes pins that a record type the gateway
+// does not answer itself reaches the agent's resolver only when the
+// relay check allows that address. A refused resolver gets SERVFAIL
+// and receives nothing.
+func TestRelayCheckGatesOtherTypes(t *testing.T) {
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	t.Cleanup(func() { _ = pc.Close() })
+	_, port, _ := net.SplitHostPort(pc.LocalAddr().String())
+	prev := relayUpstreamPort
+	relayUpstreamPort = port
+	t.Cleanup(func() { relayUpstreamPort = prev })
+
+	var hits atomic.Int32
+	go func() {
+		buf := make([]byte, 4096)
+		for {
+			n, src, err := pc.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			hits.Add(1)
+			q := new(dns.Msg)
+			if q.Unpack(buf[:n]) != nil {
+				continue
+			}
+			r := new(dns.Msg)
+			r.SetReply(q)
+			r.Answer = append(r.Answer, &dns.TXT{
+				Hdr: dns.RR_Header{Name: q.Question[0].Name, Rrtype: dns.TypeTXT, Class: dns.ClassINET, Ttl: 30},
+				Txt: []string{"relayed"},
+			})
+			out, _ := r.Pack()
+			_, _ = pc.WriteTo(out, src)
+		}
+	}()
+
+	a, err := New(testDB(t), DefaultCIDR4, DefaultCIDR6)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	var checked []string
+	refuse := true
+	a.SetRelayCheck(func(dstIP string) error {
+		checked = append(checked, dstIP)
+		if refuse {
+			return fmt.Errorf("%s is loopback", dstIP)
+		}
+		return nil
+	})
+	q := new(dns.Msg)
+	q.SetQuestion("example.com.", dns.TypeTXT)
+
+	resp := a.forwardUpstream(q, "127.0.0.1")
+	if resp.Rcode != dns.RcodeServerFailure {
+		t.Fatalf("refused resolver: rcode = %s, want SERVFAIL", dns.RcodeToString[resp.Rcode])
+	}
+	if hits.Load() != 0 {
+		t.Fatalf("refused resolver received %d queries, want 0", hits.Load())
+	}
+	if len(checked) != 1 || checked[0] != "127.0.0.1" {
+		t.Fatalf("relay check saw %v, want [127.0.0.1]", checked)
+	}
+
+	refuse = false
+	resp = a.forwardUpstream(q, "127.0.0.1")
+	if resp.Rcode != dns.RcodeSuccess || len(resp.Answer) != 1 {
+		t.Fatalf("allowed resolver: rcode = %s, answers = %d, want NOERROR with 1 answer",
+			dns.RcodeToString[resp.Rcode], len(resp.Answer))
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("allowed resolver received %d queries, want 1", hits.Load())
+	}
+
+	// A and AAAA never consult the check: the gateway answers them.
+	checked = nil
+	restore := lookupIP
+	t.Cleanup(func() { lookupIP = restore })
+	lookupIP = func(context.Context, string, string) ([]net.IP, error) {
+		return []net.IP{net.ParseIP("192.0.2.7")}, nil
+	}
+	qa := new(dns.Msg)
+	qa.SetQuestion("example.com.", dns.TypeA)
+	_ = a.forwardUpstream(qa, "127.0.0.1")
+	if len(checked) != 0 {
+		t.Fatalf("A query consulted the relay check: %v", checked)
 	}
 }
