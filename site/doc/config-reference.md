@@ -54,6 +54,7 @@ The gateway block carries operational settings — listen addresses, the WireGua
 | `genai_telemetry` | `block` | no | GenAITelemetry, if present, enables export of OpenTelemetry GenAI semantic-convention spans (gen_ai.*) for intercepted LLM requests. Requires the OTLP exporter to be configured (OTEL_EXPORTER_OTLP_ENDPOINT); without it there is nothing to export to. The block is opt-in: when absent, no gen_ai.* spans are emitted and there is no added per-request overhead. |
 | `wireguard` | `block` | no | WireGuard, if present, enables the embedded userspace WireGuard server. Required block when running WG-mode deployments. |
 | `tailscale` | `block` | no | Tailscale, if present, enables the embedded tsnet node and the Tailscale control plane (OAuth key minting, exit-node routing). Both transports may be enabled simultaneously. |
+| `secrets` | `block` | no | Sets options for the secret sources that credential `secret` blocks read. Optional: every field has a default. |
 
 **Nested block `limits {}`:**
 
@@ -118,6 +119,23 @@ inside `gateway { ... }`. Presence of the block enables tsnet.
 | `funnel` | `bool` | no | Enables Tailscale Funnel on :443 so the join bootstrap and credential webhook paths are internet-reachable via the tsnet cert domain. Requires HTTPS enabled for the tailnet; if public_url is unset the gateway derives it from the tsnet cert domain at startup. |
 | `oauth_client_id` | `string` | no | The OAuth client id used to mint per-device tailnet auth keys at approval time. |
 | `oauth_client_secret` | `string` | no | The OAuth client secret paired with OAuthClientID. |
+
+**Nested block `secrets {}`:**
+
+The body of the `secrets { ... }` sub-block inside
+`gateway { ... }`.
+
+| Attribute | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `kubernetes` | `block` | no | Sets options for credentials that have a `secret "kubernetes"` block. |
+
+**Nested block `kubernetes {}`:**
+
+The body of `secrets { kubernetes { ... } }`.
+
+| Attribute | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `refresh_interval` | `string` | no | The time between two reads of each Secret that a credential references. time.ParseDuration format. Default 30s. Minimum 1s. |
 
 ## `profile "<name>" { ... }`
 
@@ -191,6 +209,26 @@ approver "llm_approver" "example" {
 Block syntax: `credential "<type>" "<name>" { ... }`
 
 Registered types: [`anthropic_manual_key`](#credential-anthropicmanualkey), [`anthropic_oauth_subscription`](#credential-anthropicoauthsubscription), [`aws_credential`](#credential-awscredential), [`basic_auth`](#credential-basicauth), [`bearer_token`](#credential-bearertoken), [`clickhouse_credential`](#credential-clickhousecredential), [`cookie_token`](#credential-cookietoken), [`discord_bot_token`](#credential-discordbottoken), [`gemini_api_key`](#credential-geminiapikey), [`github_oauth`](#credential-githuboauth), [`google_gke_credential`](#credential-googlegkecredential), [`header_token`](#credential-headertoken), [`header_tokens`](#credential-headertokens), [`mtls_credential`](#credential-mtlscredential), [`notion_mcp_oauth`](#credential-notionmcpoauth), [`notion_oauth`](#credential-notionoauth), [`openai_codex_oauth`](#credential-openaicodexoauth), [`passthrough`](#credential-passthrough), [`postgres_credential`](#credential-postgrescredential), [`signal_cli`](#credential-signalcli), [`slack_tokens`](#credential-slacktokens), [`ssh_key`](#credential-sshkey), [`tailscale_auth`](#credential-tailscaleauth), [`telegram_bot_token`](#credential-telegrambottoken).
+
+### `secret "kubernetes" { ... }` (any credential with secret slots)
+
+Reads the credential's slot values from a Kubernetes Secret. The credential then reads no other source. Not valid on OAuth-flow or Tailscale credentials.
+
+| Attribute | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `name` | `string` | yes | Secret name. |
+| `namespace` | `string` | no | Secret namespace. Default: the gateway namespace. |
+| `key` | `string` | no | Secret key for the unnamed slot. Default `value`. |
+| `keys` | `map(string)` | no | Slot name to Secret key. A slot that is not in the map reads the key with the same name. |
+
+```hcl
+credential "mtls_credential" "corp-mtls" {
+  secret "kubernetes" {
+    name = "corp-tls"
+    keys = { cert = "tls.crt", key = "tls.key", ca = "ca.crt" }
+  }
+}
+```
 
 ### `credential "anthropic_manual_key" "<name>"`
 
