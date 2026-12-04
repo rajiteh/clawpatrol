@@ -167,13 +167,29 @@ profile "default" { credentials = [header_tokens.datadog] }
 	if err != nil {
 		t.Fatalf("emit: %v", err)
 	}
-	for _, want := range []string{`credential "header_tokens" "datadog"`, `DD-APPLICATION-KEY = "app_key"`} {
+	for _, want := range []string{
+		`credential "header_tokens" "datadog"`,
+		`DD-API-KEY         = "api_key"`,
+		`DD-APPLICATION-KEY = "app_key"`,
+	} {
 		if !strings.Contains(string(emitted), want) {
 			t.Fatalf("emitted config missing %s:\n%s", want, emitted)
 		}
 	}
-	if _, diags := config.LoadBytes(emitted, "emitted.hcl"); diags.HasErrors() {
+	gw2, diags := config.LoadBytes(emitted, "emitted.hcl")
+	if diags.HasErrors() {
 		t.Fatalf("re-load emitted bytes:\n--- emitted ---\n%s\n--- diags ---\n%v", emitted, diags)
+	}
+	want, err := gw.Dump()
+	if err != nil {
+		t.Fatalf("dump original: %v", err)
+	}
+	got, err := gw2.Dump()
+	if err != nil {
+		t.Fatalf("dump round-trip: %v", err)
+	}
+	if diff := cmp.Diff(string(want), string(got)); diff != "" {
+		t.Fatalf("round-trip mismatch (-original +emitted):\n%s\n--- emitted hcl ---\n%s", diff, emitted)
 	}
 }
 

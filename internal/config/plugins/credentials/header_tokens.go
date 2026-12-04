@@ -58,6 +58,9 @@ func headerName(s string) bool {
 
 // sortedHeaders returns the configured headers in a stable order.
 func (h *HeaderTokens) sortedHeaders() []string {
+	if h == nil {
+		return nil
+	}
 	out := make([]string, 0, len(h.Headers))
 	for name := range h.Headers {
 		out = append(out, name)
@@ -67,18 +70,32 @@ func (h *HeaderTokens) sortedHeaders() []string {
 }
 
 // InjectHTTP is part of the clawpatrol plugin API.
+//
+// Injection is atomic: if any configured slot is empty, InjectHTTP
+// returns an error without modifying req.Header so the gateway never
+// sends a half-injected request with a real secret alongside a
+// placeholder or agent-supplied value.
 func (h *HeaderTokens) InjectHTTP(_ context.Context, req *http.Request, sec runtime.Secret) error {
-	for _, name := range h.sortedHeaders() {
-		if v := sec.Extras[h.Headers[name]]; v != "" {
-			req.Header.Set(name, v)
+	headers := h.sortedHeaders()
+	var missing []string
+	for _, name := range headers {
+		slot := h.Headers[name]
+		if sec.Extras[slot] == "" {
+			missing = append(missing, fmt.Sprintf("%q (%s)", slot, name))
 		}
+	}
+	if len(missing) > 0 {
+		return fmt.Errorf("header_tokens: missing secret slot(s) %s", strings.Join(missing, ", "))
+	}
+	for _, name := range headers {
+		req.Header.Set(name, sec.Extras[h.Headers[name]])
 	}
 	return nil
 }
 
 // MatchPlaceholder is part of the clawpatrol plugin API.
 func (h *HeaderTokens) MatchPlaceholder(req *runtime.Request, placeholder string) bool {
-	if placeholder == "" || req == nil || req.Headers == nil {
+	if h == nil || placeholder == "" || req == nil || req.Headers == nil {
 		return false
 	}
 	for name := range h.Headers {
@@ -114,31 +131,41 @@ func (h *HeaderTokens) SecretSlots() []config.SecretSlot {
 	return out
 }
 
-func buildHeaderTokens(decoded any, _ string, _ *config.BuildCtx) (any, hcl.Diagnostics) {
+func validateHeaderTokens(decoded any, name string, ctx *config.BuildCtx) hcl.Diagnostics {
 	h := decoded.(*HeaderTokens)
+	var subject *hcl.Range
+	if ctx != nil && ctx.Block != nil {
+		r := ctx.Block.DefRange
+		subject = &r
+	}
 	var diags hcl.Diagnostics
 	bad := func(detail string) {
-		diags = append(diags, &hcl.Diagnostic{Severity: hcl.DiagError, Summary: "invalid header_tokens", Detail: detail})
+		diags = append(diags, &hcl.Diagnostic{
+			Severity: hcl.DiagError,
+			Summary:  fmt.Sprintf("Invalid header_tokens credential %q", name),
+			Detail:   detail,
+			Subject:  subject,
+		})
 	}
 	if len(h.Headers) == 0 {
 		bad("headers must name at least one header")
 	}
 	seen := map[string]string{}
-	for _, name := range h.sortedHeaders() {
-		slot := h.Headers[name]
-		if !headerName(name) {
-			bad(fmt.Sprintf("%q is not a valid HTTP header name", name))
+	for _, hdr := range h.sortedHeaders() {
+		slot := h.Headers[hdr]
+		if !headerName(hdr) {
+			bad(fmt.Sprintf("%q is not a valid HTTP header name", hdr))
 		}
 		if !headerTokensSlotName.MatchString(slot) {
-			bad(fmt.Sprintf("header %q: slot %q must be lowercase letters, digits and underscores", name, slot))
+			bad(fmt.Sprintf("header %q: slot %q must be lowercase letters, digits and underscores", hdr, slot))
 		}
-		canon := textproto.CanonicalMIMEHeaderKey(name)
+		canon := textproto.CanonicalMIMEHeaderKey(hdr)
 		if prev, ok := seen[canon]; ok {
-			bad(fmt.Sprintf("headers %q and %q are the same header", prev, name))
+			bad(fmt.Sprintf("headers %q and %q are the same header", prev, hdr))
 		}
-		seen[canon] = name
+		seen[canon] = hdr
 	}
-	return h, diags
+	return diags
 }
 
 func init() {
@@ -151,7 +178,8 @@ func init() {
 		Disambiguators: []string{"placeholder"},
 		New:            newer[HeaderTokens](),
 		Runtime:        (*HeaderTokens)(nil),
-		Build:          buildHeaderTokens,
+		Validate:       validateHeaderTokens,
+		Build:          passthrough,
 		Emit: func(body any, _ string, b *hclwrite.Body) {
 			v := body.(*HeaderTokens)
 			m := make(map[string]cty.Value, len(v.Headers))
