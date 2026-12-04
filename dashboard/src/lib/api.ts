@@ -97,6 +97,24 @@ export type Integration = {
   // credential stays connected on the token it still holds. Never
   // carries a provider response body or token material.
   refresh_error?: string;
+  // Set when the credential reads its value from a Kubernetes Secret
+  // (a `secret "kubernetes"` block in the HCL). The dashboard shows
+  // such a credential as read-only.
+  source?: CredentialSource | null;
+};
+
+export type CredentialSource = {
+  kind: "kubernetes";
+  // "<namespace>/<name>".
+  secret: string;
+  // True before the gateway has read the Secret once.
+  pending?: boolean;
+  // True when the Secret does not exist.
+  missing?: boolean;
+  // Unix seconds of the last successful read.
+  fetched_at?: number;
+  // Last read error, when the last read failed.
+  error?: string;
 };
 
 // tailscaleConnect asks the gateway for the live tsnet login URL.
@@ -228,6 +246,8 @@ export type RuleSummary = {
     policy?: string;
     cache_ttl?: number;
   }>;
+  // `destinations` of a `net` rule: hosts, wildcards and CIDRs.
+  destinations?: string[];
   // CEL condition string. Empty for catch-all rules. Variables
   // exposed depend on the family: http.{method, path, query,
   // headers, body, body_json}, sql.{verb, tables, function,
@@ -453,7 +473,10 @@ export type Whoami = {
 };
 
 export async function logout(): Promise<void> {
-  const r = await fetch("/__logout", { method: "POST", credentials: "same-origin" });
+  const r = await fetch("/__logout", {
+    method: "POST",
+    credentials: "same-origin",
+  });
   if (!r.ok && r.status !== 401) throw new Error(await r.text());
 }
 
@@ -465,7 +488,9 @@ export async function getStatus(profile?: string): Promise<Integration[]> {
 }
 
 export async function deleteAgent(ip: string): Promise<void> {
-  const r = await api(`/api/agents/delete?ip=${encodeURIComponent(ip)}`, { method: "POST" });
+  const r = await api(`/api/agents/delete?ip=${encodeURIComponent(ip)}`, {
+    method: "POST",
+  });
   if (!r.ok) throw new Error(await r.text());
 }
 
@@ -484,10 +509,35 @@ export type UpdateBanner = {
   advisory?: string;
 };
 
+// EnrolledPeer mirrors the backend enrolledPeerView bundled into
+// /api/state. Enrolled (self-registered) WireGuard peers are keyed by
+// their wg IP, same as an Agent — join on peer_ip === agent.ip. The
+// liveness window (keepalive_interval_seconds × reap_count) and the
+// missed-interval count are derived in the UI; last_rx_at is when the
+// gateway last saw the peer's rx advance.
+export type EnrolledPeer = {
+  peer_ip: string;
+  transport: string;
+  authorizer_type: string;
+  authorizer_name: string;
+  subject_key: string;
+  display_name: string;
+  owner: string;
+  profile: string;
+  public_key?: string;
+  metadata?: Record<string, string>;
+  created_at: string;
+  last_handshake?: string;
+  keepalive_interval_seconds?: number;
+  reap_count?: number;
+  last_rx_at?: string;
+};
+
 type StateResp = {
   whoami: Whoami;
   integrations: Integration[];
   agents: Agent[];
+  enrolled_peers?: EnrolledPeer[];
   update?: UpdateBanner | null;
   // Basename of the gateway config file (e.g. "gateway.hcl",
   // "dev.hcl"). Surfaced in UI hints so operators see the actual

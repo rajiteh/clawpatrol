@@ -3,7 +3,7 @@ import { useState } from "react";
 import type { Integration, TailscaleNodeState } from "../lib/api";
 import { clearCredential, oauthRevoke, tailscaleConnect, tailscaleDisconnect } from "../lib/api";
 import { credentialTypeLabel } from "../lib/credentialLabels";
-import { expiryLabel } from "../lib/format";
+import { expiryLabel, sourceLabel, sourceStatus } from "../lib/format";
 import { CredentialSecretsModal } from "./CredentialSecretsModal";
 import { IntegrationIcon } from "./Logos";
 import { Modal } from "./Modal";
@@ -272,7 +272,9 @@ function Card({
 }) {
   const connected = isConnected(i);
   const hasSlots = (i.slots?.length ?? 0) > 0;
-  const clickable = i.has_oauth || hasSlots || (i.has_tailscale_auth && !connected);
+  // A credential that reads a Kubernetes Secret is read-only here.
+  const readOnly = !!i.source;
+  const clickable = !readOnly && (i.has_oauth || hasSlots || (i.has_tailscale_auth && !connected));
   // Tailscale identities can persist while the live node is *not*
   // running (rejected machine key, expired auth, etc.) — the gateway
   // exposes has_state in that window so the card can offer a Reset
@@ -287,8 +289,11 @@ function Card({
   // tokens stored: keep the disconnect affordance so they can be
   // dropped, not only overwritten by a fresh flow.
   const needsReauth = !!i.needs_reauth;
-  const showDisconnect = connected || canReset || verifyFailed || needsReauth || !!i.refresh_error;
-  const status = connected ? connectedStatusLabel(i) : disconnectedStatusLabel(i, hasSlots);
+  const showDisconnect =
+    !readOnly && (connected || canReset || verifyFailed || needsReauth || !!i.refresh_error);
+  const status =
+    sourceStatus(i, connected) ||
+    (connected ? connectedStatusLabel(i) : disconnectedStatusLabel(i, hasSlots));
   // Plugin display name (e.g. "GitHub", "Postgres"). Falls back to the
   // raw HCL type key for unrecognised plugins.
   const label = credentialTypeLabel(i.type, i.type);
@@ -363,7 +368,7 @@ function contextualSubtitle(
 ): string {
   // Plugin label always leads the subtitle now that the heading shows
   // just the bare HCL name. OAuth identity (when present) follows.
-  const hint = subtitleHint(i, connected, hasSlots);
+  const hint = sourceLabel(i) || subtitleHint(i, connected, hasSlots);
   return hint ? `${label} · ${hint}` : label;
 }
 

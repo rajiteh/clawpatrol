@@ -82,7 +82,7 @@ eval "$(clawpatrol env)"
 Set `CLAWPATROL_NO_ENV=1` to disable pushdown for a single
 invocation.
 
-Generic credential types (`bearer_token`, `header_token`, `mtls`)
+Generic credential types (`bearer_token`, `header_token`, `header_tokens`, `mtls`)
 have no built-in pushdown — their SDKs don't have a published env
 var convention. For those, either dial directly through the
 gateway's network path (the credential still injects at MITM time)
@@ -187,7 +187,9 @@ profiles, so there's no dispatch problem.
 
 ## Where the real secret lives
 
-The gateway resolves a credential's secret bytes through three
+A credential with a `secret` block reads only its Kubernetes Secret
+(see [Kubernetes Secrets](#kubernetes-secrets)). For every other
+credential, the gateway resolves the secret bytes through three
 backends, in this order:
 
 1. **Dashboard** — values pasted into the credential's slot(s) in
@@ -227,6 +229,69 @@ ignores env fallbacks even for slots you didn't paste. So for
 multi-slot credentials like mTLS, paste every required slot through
 the same channel — mixing dashboard for `cert` and env for `key`
 will silently fall through to an empty key.
+
+### Kubernetes Secrets
+
+A gateway that runs in Kubernetes can read a credential's value from a
+Secret. Add a `secret "kubernetes"` block to the credential:
+
+```hcl
+credential "bearer_token" "github" {
+  endpoint = https.github
+
+  secret "kubernetes" {
+    name = "github"   # Secret name
+    key  = "token"    # key for the unnamed slot; default "value"
+  }
+}
+
+credential "mtls_credential" "corp-mtls" {
+  endpoint = https.internal
+
+  secret "kubernetes" {
+    name      = "corp-tls"
+    namespace = "clawpatrol"   # default: the gateway namespace
+    keys      = { cert = "tls.crt", key = "tls.key", ca = "ca.crt" }
+  }
+}
+```
+
+`keys` maps a slot name to a Secret key. A slot that is not in `keys`
+reads the key with the same name. The loader rejects the block on OAuth
+and Tailscale credentials, and on slots that the type does not declare.
+
+A credential with a `secret` block reads only that Secret. The gateway
+does not fall back to dashboard values or env vars for it, and the
+dashboard shows the credential as read-only. Credentials without the
+block keep the order above.
+
+The gateway reads each referenced Secret at start and then every
+`refresh_interval` (default 30s), and keeps the values in memory:
+
+```hcl
+gateway {
+  secrets {
+    kubernetes {
+      refresh_interval = "30s"
+    }
+  }
+}
+```
+
+A changed Secret takes effect without a restart. A deleted Secret leaves
+the credential with no value. If a read fails, the gateway keeps the last
+value and logs the error. `/readyz` returns 503 until every referenced
+Secret has been read once (or found missing).
+
+The gateway uses the bytes as they are. It does not remove a trailing
+newline. `kubectl create secret --from-file` and `echo` can add one, and
+a header value with a newline fails. Use `--from-literal`, `printf`, or an
+ExternalSecret.
+
+The gateway ServiceAccount needs `get` on each Secret. Limit the Role
+with `resourceNames`. See
+[`examples/kubernetes/gateway-secrets.yaml`](https://github.com/denoland/clawpatrol/blob/main/examples/kubernetes/gateway-secrets.yaml)
+for the Role, RoleBinding, and sample ExternalSecrets.
 
 ## Matching on credential in rules
 

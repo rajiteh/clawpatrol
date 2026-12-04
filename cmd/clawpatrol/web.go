@@ -137,9 +137,14 @@ func (w *webMux) dashboardPasswordPrincipal() principal {
 	return principal{Kind: principalDashboardPassword, Owner: dashboardRootUsername}
 }
 
+// routeAuthIndex maps each path to its auth requirement. Auth is per path, so
+// rows that share a path (one per method) must agree on it.
 func routeAuthIndex(routes []webRoute) map[string]authRequirement {
 	out := make(map[string]authRequirement, len(routes))
 	for _, route := range routes {
+		if prev, ok := out[route.Path]; ok && prev != route.Auth {
+			panic("web route " + route.Path + " has conflicting auth requirements")
+		}
 		out[route.Path] = route.Auth
 	}
 	return out
@@ -212,10 +217,17 @@ func (w *webMux) handler() http.Handler {
 	mux := http.NewServeMux()
 	routes := w.routes()
 	w.routeAuth = routeAuthIndex(routes)
+	registered := map[string]bool{}
 	for _, route := range routes {
 		if route.Method == "" {
 			panic("web route missing method: " + route.Path)
 		}
+		// A handler that serves several methods has one row per method;
+		// the mux dispatches on path only.
+		if registered[route.Path] {
+			continue
+		}
+		registered[route.Path] = true
 		mux.HandleFunc(route.Path, route.Handler)
 	}
 	w.mountCredentialWebhooks(mux)
@@ -231,6 +243,7 @@ func (w *webMux) handler() http.Handler {
 func (w *webMux) routes() []webRoute {
 	return []webRoute{
 		{Method: http.MethodGet, Path: "/info", Auth: authPublic, Handler: w.serveInfo},
+		{Method: http.MethodGet, Path: "/readyz", Auth: authPublic, Handler: w.serveReadyz},
 		{Method: http.MethodGet, Path: "/ca.crt", Auth: authPublic, Handler: w.serveCA},
 		// /api/whoami + /api/agents are gone — superseded by /api/state.
 		// /api/status stays because DevicePage scopes it with ?profile=.
@@ -273,6 +286,10 @@ func (w *webMux) routes() []webRoute {
 		{Method: http.MethodPost, Path: "/api/onboard/claim", Auth: authPublic, Handler: w.apiOnboardClaim},
 		{Method: http.MethodGet, Path: "/api/env-pushdown", Auth: authSelfAuthenticating, Handler: w.apiEnvPushdown},
 		{Method: http.MethodPost, Path: "/api/peer/tsnet/register", Auth: authSelfAuthenticating, Handler: w.apiPeerTsnetRegister},
+		{Method: http.MethodPost, Path: enrollmentRegisterPath, Auth: authSelfAuthenticating, Handler: w.apiEnrollmentRegister},
+		// DELETE deregisters; the handler checks the peer API token.
+		{Method: http.MethodDelete, Path: enrollmentRegisterPath, Auth: authSelfAuthenticating, Handler: w.apiEnrollmentRegister},
+		{Method: http.MethodGet, Path: "/api/enrollment/peers", Auth: authDashboard, Handler: w.apiEnrollmentList},
 		// /__login is the auth point itself — it MUST be reachable
 		// without a credential. The handler dispatches on r.Method
 		// (GET renders the form, POST validates + mints a session
@@ -1169,6 +1186,7 @@ func (w *webMux) apiState(rw http.ResponseWriter, r *http.Request) {
 		"whoami":                  w.whoamiData(r),
 		"integrations":            w.statusList(r),
 		"agents":                  w.agentsList(),
+		"enrolled_peers":          w.enrolledPeersForState(),
 		"update":                  currentUpdateBanner.Load(),
 		"config_file":             filepath.Base(w.g.cfgPath),
 		"dashboard_config_writes": w.g.cfg.Load().DashboardConfigWrites(),
@@ -1189,6 +1207,18 @@ func (w *webMux) apiState(rw http.ResponseWriter, r *http.Request) {
 	w.stateCacheMu.Unlock()
 
 	serveState(rw, r, body, tag)
+}
+
+// enrolledPeersForState returns the enrolled-peer views bundled into
+// /api/state for the dashboard. Errors (and the no-enrollment case)
+// degrade to an empty slice so a DB hiccup never blanks the whole
+// dashboard, and the JSON is always [] rather than null.
+func (w *webMux) enrolledPeersForState() []enrolledPeerView {
+	views, err := w.g.listEnrolledPeerViews()
+	if err != nil || views == nil {
+		return []enrolledPeerView{}
+	}
+	return views
 }
 
 const stateCacheTTL = 1 * time.Second
@@ -1276,6 +1306,10 @@ func (w *webMux) apiCredentialsSet(rw http.ResponseWriter, r *http.Request) {
 	sp, ok := ent.Body.(config.SecretSlotsProvider)
 	if !ok {
 		http.Error(rw, "credential is OAuth-flow, use /api/oauth/start", 400)
+		return
+	}
+	if secret := w.g.k8sSecrets.SecretName(body.ID); secret != "" {
+		http.Error(rw, "credential reads Kubernetes Secret "+secret+"; change the Secret instead", http.StatusConflict)
 		return
 	}
 	defer w.lockCredentialSave(body.ID)()
@@ -1446,11 +1480,29 @@ func (w *webMux) apiCredentialsClear(rw http.ResponseWriter, r *http.Request) {
 		http.Error(rw, err.Error(), 500)
 		return
 	}
-	if err := clearCredentialVerification(w.g.db, body.ID); err != nil {
-		log.Printf("credentials: clear verification for %s: %v", body.ID, err)
+	// A credential that reads a Kubernetes Secret keeps the verdict for
+	// that value; only the unused stored value goes.
+	if !w.g.k8sSecrets.Has(body.ID) {
+		if err := clearCredentialVerification(w.g.db, body.ID); err != nil {
+			log.Printf("credentials: clear verification for %s: %v", body.ID, err)
+		}
 	}
 	w.bustStateCache()
 	writeJSON(rw, map[string]any{"ok": true})
+}
+
+// serveReadyz is the readiness probe. It fails until every Kubernetes
+// Secret that a credential references has a first result. The body does
+// not name Secrets; the gateway log does.
+func (w *webMux) serveReadyz(rw http.ResponseWriter, _ *http.Request) {
+	rw.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	rw.Header().Set("Cache-Control", "no-store")
+	if ok, pending := w.g.k8sSecrets.Ready(); !ok {
+		rw.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = fmt.Fprintf(rw, "waiting for %d Kubernetes Secrets\n", len(pending))
+		return
+	}
+	_, _ = io.WriteString(rw, "ok\n")
 }
 
 // lookupOAuthFlow finds the OAuth flow for a credential bare name in
@@ -2034,6 +2086,15 @@ func (w *webMux) writeActionFixture(rw http.ResponseWriter, ev *Event) {
 		http.Error(rw, "policy not loaded", http.StatusServiceUnavailable)
 		return
 	}
+	if ev.Family == config.NetFamily {
+		fx, err := exportNetFixture(policy, ev)
+		if err != nil {
+			http.Error(rw, err.Error(), http.StatusBadRequest)
+			return
+		}
+		writeFixtureJSON(rw, ev, fx)
+		return
+	}
 	if ev.Endpoint == "" {
 		http.Error(rw, "action predates endpoint tracking; cannot export as fixture", 400)
 		return
@@ -2102,12 +2163,67 @@ func (w *webMux) writeActionFixture(rw http.ResponseWriter, ev *Event) {
 		http.Error(rw, fmt.Sprintf("endpoint family %q is not yet exportable", ep.Family), http.StatusNotImplemented)
 		return
 	}
+	writeFixtureJSON(rw, ev, fx)
+}
 
+func writeFixtureJSON(rw http.ResponseWriter, ev *Event, fx *Fixture) {
 	rw.Header().Set("Content-Type", "application/json")
 	rw.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s.json"`, ev.ID))
 	enc := json.NewEncoder(rw)
 	enc.SetIndent("", "  ")
 	_ = enc.Encode(fx)
+}
+
+// exportNetFixture builds a `net` fixture from a relayed flow event.
+// The flow fields come from the event's facets; a default deny has no
+// rule and no endpoint.
+func exportNetFixture(policy *config.CompiledPolicy, ev *Event) (*Fixture, error) {
+	if ev.Action != "allow" && ev.Action != "deny" {
+		return nil, fmt.Errorf("net action %q is not exportable as a fixture", ev.Action)
+	}
+	if ev.Rule == "" && ev.Action == "allow" {
+		return nil, fmt.Errorf("net allow without a rule is not exportable as a fixture")
+	}
+	if ev.Rule != "" && !strings.HasPrefix(ev.Reason, fmt.Sprintf("net rule %q", ev.Rule)) {
+		return nil, fmt.Errorf("net action was not decided by rule %q (the dial failed); cannot export as fixture", ev.Rule)
+	}
+	str := func(k string) string { s, _ := ev.Facets[k].(string); return s }
+	n := &NetAction{Proto: str("proto"), DstIP: str("dst_ip"), DstHost: str("dst_host")}
+	switch p := ev.Facets["dst_port"].(type) {
+	case int:
+		n.DstPort = p
+	case float64:
+		n.DstPort = int(p)
+	}
+	switch hs := ev.Facets["dst_hosts"].(type) {
+	case []string:
+		n.DstHosts = hs
+	case []any:
+		for _, h := range hs {
+			if s, ok := h.(string); ok {
+				n.DstHosts = append(n.DstHosts, s)
+			}
+		}
+	}
+	if _, err := n.Flow(); err != nil {
+		return nil, fmt.Errorf("net action has no complete flow recorded: %w", err)
+	}
+	profile := str("profile")
+	if policy.DeclaresProfiles() {
+		if _, ok := policy.Profiles[profile]; !ok {
+			return nil, fmt.Errorf("net action: peer profile %q is not in the policy; cannot export", profile)
+		}
+	} else {
+		profile = ""
+	}
+	m := Match{Verdict: ev.Action, Rule: ev.Rule, Reason: ev.Reason}
+	if ev.Rule != "" {
+		m.Reason = strings.TrimPrefix(strings.TrimPrefix(ev.Reason, fmt.Sprintf("net rule %q", ev.Rule)), ": ")
+	}
+	if ev.Endpoint != "" {
+		m.Endpoint = config.NetFamily + "." + ev.Endpoint
+	}
+	return &Fixture{Match: m, Action: Action{PeerIP: ev.AgentIP, Profile: profile, Net: n}}, nil
 }
 
 func validateHTTPFixtureBodyCapture(ev *Event) error {
@@ -2712,6 +2828,11 @@ type Event struct {
 	// the rule that produced its verdict (site/doc/clawpatrol-test.md).
 	Endpoint string `json:"endpoint,omitempty"`
 	Rule     string `json:"rule,omitempty"`
+
+	// DstHost is the name a `net` rule matched a relayed flow against:
+	// the TLS SNI, or the newest name the gateway's DNS answered for the
+	// destination address. Persisted inside Facets.
+	DstHost string `json:"dst_host,omitempty"`
 
 	// Credential is the bare name of the credential the dispatch site
 	// resolved for this request (what it set on

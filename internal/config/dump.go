@@ -83,6 +83,9 @@ func dumpWireGuard(w *WireGuardBlock) map[string]any {
 	if w.ListenPort != 0 {
 		out["listen_port"] = w.ListenPort
 	}
+	if w.MTU != nil {
+		out["mtu"] = *w.MTU
+	}
 	if w.HostLoopbackPort != 0 {
 		out["host_loopback_port"] = w.HostLoopbackPort
 	}
@@ -153,6 +156,9 @@ func dumpDefaults(d *Defaults) map[string]any {
 	if d.HumanOnTimeout != "" {
 		out["human_on_timeout"] = d.HumanOnTimeout
 	}
+	if d.FlowNameTTL != "" {
+		out["flow_name_ttl"] = d.FlowNameTTL
+	}
 	return out
 }
 
@@ -172,6 +178,9 @@ func dumpPolicy(p *Policy) map[string]any {
 	}
 	if v := dumpEntityMap(p.Tunnels); v != nil {
 		out["tunnels"] = v
+	}
+	if v := dumpEntityMap(p.Enrollments); v != nil {
+		out["enrollments"] = v
 	}
 	if v := dumpProfiles(p.Profiles); v != nil {
 		out["profiles"] = v
@@ -216,6 +225,9 @@ func dumpEntityMap(m map[string]*Entity) map[string]any {
 					row[spec.Name] = v
 				}
 			}
+		}
+		if ent.Framework.Secret != nil {
+			row["secret"] = ent.Framework.Secret
 		}
 		out[name] = row
 	}

@@ -168,6 +168,7 @@ func Emit(gw *Gateway) ([]byte, error) {
 	emitGroup(body, p, KindTunnel)
 	emitGroup(body, p, KindEndpoint)
 	emitGroup(body, p, KindRule)
+	emitGroup(body, p, KindEnrollment)
 	emitGroup(body, p, KindProfile)
 
 	return f.Bytes(), nil
@@ -223,6 +224,15 @@ func emitGatewayBlock(body *hclwrite.Body, s *GatewaySettings) {
 	if s.Tailscale != nil {
 		emitTailscaleBlock(gw, s.Tailscale)
 	}
+	if s.Secrets != nil {
+		sb := gw.AppendNewBlock("secrets", nil).Body()
+		if k := s.Secrets.Kubernetes; k != nil {
+			kb := sb.AppendNewBlock("kubernetes", nil).Body()
+			if k.RefreshInterval != "" {
+				kb.SetAttributeValue("refresh_interval", cty.StringVal(k.RefreshInterval))
+			}
+		}
+	}
 }
 
 func emitWireGuardBlock(parent *hclwrite.Body, w *WireGuardBlock) {
@@ -232,6 +242,9 @@ func emitWireGuardBlock(parent *hclwrite.Body, w *WireGuardBlock) {
 	}
 	if w.ListenPort != 0 {
 		b.SetAttributeValue("listen_port", cty.NumberIntVal(int64(w.ListenPort)))
+	}
+	if w.MTU != nil {
+		b.SetAttributeValue("mtu", cty.NumberIntVal(int64(*w.MTU)))
 	}
 	if w.HostLoopbackPort != 0 {
 		b.SetAttributeValue("host_loopback_port", cty.NumberIntVal(int64(w.HostLoopbackPort)))
@@ -301,6 +314,9 @@ func emitDefaultsBlock(body *hclwrite.Body, d *Defaults) {
 	if d.HumanOnTimeout != "" {
 		b.SetAttributeValue("human_on_timeout", cty.StringVal(d.HumanOnTimeout))
 	}
+	if d.FlowNameTTL != "" {
+		b.SetAttributeValue("flow_name_ttl", cty.StringVal(d.FlowNameTTL))
+	}
 }
 
 // emitGroup walks p.Order, filters by kind, and emits each entry's
@@ -362,6 +378,12 @@ func leftoverNames(p *Policy, kind Kind, emitted map[string]bool) []string {
 				out = append(out, n)
 			}
 		}
+	case KindEnrollment:
+		for n := range p.Enrollments {
+			if !emitted[n] {
+				out = append(out, n)
+			}
+		}
 	case KindProfile:
 		for n := range p.Profiles {
 			if !emitted[n] {
@@ -405,6 +427,12 @@ func emitOne(body *hclwrite.Body, p *Policy, kind Kind, name string) bool {
 			return false
 		}
 		emitEntityBlock(body, "tunnel", ent, name)
+	case KindEnrollment:
+		ent, ok := p.Enrollments[name]
+		if !ok {
+			return false
+		}
+		emitEntityBlock(body, "enrollment", ent, name)
 	case KindProfile:
 		pr, ok := p.Profiles[name]
 		if !ok {
@@ -461,6 +489,9 @@ func emitFrameworkAttrs(b *hclwrite.Body, ent *Entity) {
 				SetIdent(b, spec.Name, ri.Ref(spec.Kind, ref))
 			}
 		}
+	}
+	if ent.Framework.Secret != nil {
+		emitSecretRef(b, ent.Framework.Secret)
 	}
 }
 
