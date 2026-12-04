@@ -138,61 +138,6 @@ profile "default" { credentials = [basic_auth.api] }
 	}
 }
 
-func TestEmitHeaderTokensCredential(t *testing.T) {
-	gw, diags := config.LoadBytes([]byte(`gateway {
-  wireguard {
-    subnet_cidr = "10.55.0.0/24"
-    endpoint    = "127.0.0.1:51820"
-  }
-}
-
-endpoint "https" "datadog" {
-  hosts = ["api.datadoghq.com"]
-}
-
-credential "header_tokens" "datadog" {
-  endpoint = https.datadog
-  headers = {
-    "DD-API-KEY"         = "api_key"
-    "DD-APPLICATION-KEY" = "app_key"
-  }
-}
-
-profile "default" { credentials = [header_tokens.datadog] }
-`), "header-tokens.hcl")
-	if diags.HasErrors() {
-		t.Fatalf("load: %v", diags)
-	}
-	emitted, err := config.Emit(gw)
-	if err != nil {
-		t.Fatalf("emit: %v", err)
-	}
-	for _, want := range []string{
-		`credential "header_tokens" "datadog"`,
-		`DD-API-KEY         = "api_key"`,
-		`DD-APPLICATION-KEY = "app_key"`,
-	} {
-		if !strings.Contains(string(emitted), want) {
-			t.Fatalf("emitted config missing %s:\n%s", want, emitted)
-		}
-	}
-	gw2, diags := config.LoadBytes(emitted, "emitted.hcl")
-	if diags.HasErrors() {
-		t.Fatalf("re-load emitted bytes:\n--- emitted ---\n%s\n--- diags ---\n%v", emitted, diags)
-	}
-	want, err := gw.Dump()
-	if err != nil {
-		t.Fatalf("dump original: %v", err)
-	}
-	got, err := gw2.Dump()
-	if err != nil {
-		t.Fatalf("dump round-trip: %v", err)
-	}
-	if diff := cmp.Diff(string(want), string(got)); diff != "" {
-		t.Fatalf("round-trip mismatch (-original +emitted):\n%s\n--- emitted hcl ---\n%s", diff, emitted)
-	}
-}
-
 func TestEmitSignalCLIDeleteOnDecision(t *testing.T) {
 	gw, diags := config.LoadBytes([]byte(`gateway {
   wireguard {

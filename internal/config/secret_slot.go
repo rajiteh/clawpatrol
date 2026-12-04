@@ -21,10 +21,8 @@ type SecretSlot struct {
 // instead) leave this unimplemented; the dashboard then renders the
 // OAuth connect button rather than a paste-secret modal.
 //
-// Most plugins return a constant slice, though parameterized types
-// (such as header_tokens) derive slots from their decoded HCL config,
-// so callers should invoke SecretSlots on the built entity body
-// rather than on a typed-nil Plugin.Runtime sentinel.
+// Plugin authors return a constant slice — slot definitions don't
+// vary per credential instance.
 type SecretSlotsProvider interface {
 	SecretSlots() []SecretSlot
 }

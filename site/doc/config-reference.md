@@ -189,7 +189,7 @@ approver "llm_approver" "example" {
 
 Block syntax: `credential "<type>" "<name>" { ... }`
 
-Registered types: [`anthropic_manual_key`](#credential-anthropicmanualkey), [`anthropic_oauth_subscription`](#credential-anthropicoauthsubscription), [`aws_credential`](#credential-awscredential), [`basic_auth`](#credential-basicauth), [`bearer_token`](#credential-bearertoken), [`clickhouse_credential`](#credential-clickhousecredential), [`cookie_token`](#credential-cookietoken), [`discord_bot_token`](#credential-discordbottoken), [`gemini_api_key`](#credential-geminiapikey), [`github_oauth`](#credential-githuboauth), [`google_gke_credential`](#credential-googlegkecredential), [`header_token`](#credential-headertoken), [`header_tokens`](#credential-headertokens), [`mtls_credential`](#credential-mtlscredential), [`notion_mcp_oauth`](#credential-notionmcpoauth), [`notion_oauth`](#credential-notionoauth), [`openai_codex_oauth`](#credential-openaicodexoauth), [`passthrough`](#credential-passthrough), [`postgres_credential`](#credential-postgrescredential), [`signal_cli`](#credential-signalcli), [`slack_tokens`](#credential-slacktokens), [`ssh_key`](#credential-sshkey), [`tailscale_auth`](#credential-tailscaleauth), [`telegram_bot_token`](#credential-telegrambottoken).
+Registered types: [`anthropic_manual_key`](#credential-anthropicmanualkey), [`anthropic_oauth_subscription`](#credential-anthropicoauthsubscription), [`aws_credential`](#credential-awscredential), [`basic_auth`](#credential-basicauth), [`bearer_token`](#credential-bearertoken), [`clickhouse_credential`](#credential-clickhousecredential), [`cookie_token`](#credential-cookietoken), [`discord_bot_token`](#credential-discordbottoken), [`gemini_api_key`](#credential-geminiapikey), [`github_oauth`](#credential-githuboauth), [`google_gke_credential`](#credential-googlegkecredential), [`header_token`](#credential-headertoken), [`mtls_credential`](#credential-mtlscredential), [`notion_mcp_oauth`](#credential-notionmcpoauth), [`notion_oauth`](#credential-notionoauth), [`openai_codex_oauth`](#credential-openaicodexoauth), [`passthrough`](#credential-passthrough), [`postgres_credential`](#credential-postgrescredential), [`signal_cli`](#credential-signalcli), [`slack_tokens`](#credential-slacktokens), [`ssh_key`](#credential-sshkey), [`tailscale_auth`](#credential-tailscaleauth), [`telegram_bot_token`](#credential-telegrambottoken).
 
 ### `credential "anthropic_manual_key" "<name>"`
 
@@ -336,36 +336,6 @@ embedded inside a larger header value do not select this credential.
 ```hcl
 credential "header_token" "example" {
   header = "X-API-Key"
-}
-```
-
-### `credential "header_tokens" "<name>"`
-
-Stamps one secret slot onto each configured HTTP header.
-
-Use it when an upstream wants more than one secret on the same
-request, which one header_token cannot do: the gateway injects one
-credential per request, so two header_token credentials on one
-endpoint leave one header holding its placeholder. Each header maps
-to a named secret slot, filled like any multi-slot credential (the
-dashboard's connect form, or a secret source that reads named keys).
-The CLAWPATROL_SECRET_* environment store only carries its fixed slot
-names, so it cannot fill these.
-
-When a header_tokens credential uses a placeholder disambiguator, the
-request selects it when any configured header carries exactly the
-placeholder.
-
-| Attribute | Type | Required | Description |
-|-----------|------|----------|-------------|
-| `headers` | `map[string]string` | yes | Maps each HTTP header to overwrite to the secret slot whose value it gets, e.g. { "DD-API-KEY" = "api_key" }. |
-
-```hcl
-credential "header_tokens" "example" {
-  headers = {
-    "DD-API-KEY"         = "api_key"
-    "DD-APPLICATION-KEY" = "app_key"
-  }
 }
 ```
 
