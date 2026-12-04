@@ -153,6 +153,17 @@ type Allocator struct {
 	patterns  []patternBinding         // wildcard host bindings, longest suffix first
 	free      []uint32                 // recycled IDs
 	used      map[uint32]struct{}      // ID set, for fast in-use check
+
+	// relayCheck decides the agent-chosen resolver before
+	// relayUpstream dials it. Nil allows every resolver.
+	relayCheck func(dstIP string) error
+}
+
+// SetRelayCheck installs the check relayUpstream runs on the resolver
+// address the agent addressed. A non-nil error answers SERVFAIL and
+// sends nothing. Call it before the allocator serves queries.
+func (a *Allocator) SetRelayCheck(check func(dstIP string) error) {
+	a.relayCheck = check
 }
 
 // patternBinding holds one wildcard host declaration plus the
@@ -786,7 +797,9 @@ func (a *Allocator) lazyAllocateForPattern(hostname string) bool {
 // re-implementing per-type serialisation against an incomplete API
 // surface. Relaying preserves wire fidelity (EDNS, flags, DNSSEC
 // records) and matches operator intent — if the agent's resolv.conf
-// names a specific resolver, that resolver answers TXT lookups.
+// names a specific resolver, that resolver answers TXT lookups. The
+// relay check (SetRelayCheck) runs first on that resolver address; a
+// refused one gets SERVFAIL.
 //
 // The synth path classifies an empty result: a transient resolver
 // failure is SERVFAIL (uncached), a name with no record of the queried
@@ -807,6 +820,12 @@ func (a *Allocator) forwardUpstream(q *dns.Msg, dstIP string) *dns.Msg {
 	case dns.TypeHTTPS, dns.TypeSVCB:
 		return nodataResponse(q)
 	default:
+		if dstIP != "" && a.relayCheck != nil {
+			if err := a.relayCheck(dstIP); err != nil {
+				log.Printf("dnsvip: relay to %s refused: %v", dstIP, err)
+				return errorResp(q, dns.RcodeServerFailure)
+			}
+		}
 		return relayUpstream(q, dstIP)
 	}
 }
@@ -897,6 +916,10 @@ func synthIPResponse(q *dns.Msg, network string) *dns.Msg {
 	return resp
 }
 
+// relayUpstreamPort is the resolver port relayUpstream dials. A var so
+// tests can point it at a local server.
+var relayUpstreamPort = "53"
+
 // relayUpstream forwards the query verbatim to the dstIP the agent
 // originally addressed and returns whatever comes back. Used for
 // record types the synth path doesn't handle.
@@ -905,7 +928,7 @@ func relayUpstream(q *dns.Msg, dstIP string) *dns.Msg {
 		return errorResp(q, dns.RcodeServerFailure)
 	}
 	c := &dns.Client{Net: "udp", Timeout: 3 * time.Second}
-	in, _, err := c.Exchange(q, net.JoinHostPort(dstIP, "53"))
+	in, _, err := c.Exchange(q, net.JoinHostPort(dstIP, relayUpstreamPort))
 	if err != nil {
 		log.Printf("dnsvip: relay to %s: %v", dstIP, err)
 		return errorResp(q, dns.RcodeServerFailure)
