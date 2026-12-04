@@ -138,6 +138,45 @@ profile "default" { credentials = [basic_auth.api] }
 	}
 }
 
+func TestEmitHeaderTokensCredential(t *testing.T) {
+	gw, diags := config.LoadBytes([]byte(`gateway {
+  wireguard {
+    subnet_cidr = "10.55.0.0/24"
+    endpoint    = "127.0.0.1:51820"
+  }
+}
+
+endpoint "https" "datadog" {
+  hosts = ["api.datadoghq.com"]
+}
+
+credential "header_tokens" "datadog" {
+  endpoint = https.datadog
+  headers = {
+    "DD-API-KEY"         = "api_key"
+    "DD-APPLICATION-KEY" = "app_key"
+  }
+}
+
+profile "default" { credentials = [header_tokens.datadog] }
+`), "header-tokens.hcl")
+	if diags.HasErrors() {
+		t.Fatalf("load: %v", diags)
+	}
+	emitted, err := config.Emit(gw)
+	if err != nil {
+		t.Fatalf("emit: %v", err)
+	}
+	for _, want := range []string{`credential "header_tokens" "datadog"`, `DD-APPLICATION-KEY = "app_key"`} {
+		if !strings.Contains(string(emitted), want) {
+			t.Fatalf("emitted config missing %s:\n%s", want, emitted)
+		}
+	}
+	if _, diags := config.LoadBytes(emitted, "emitted.hcl"); diags.HasErrors() {
+		t.Fatalf("re-load emitted bytes:\n--- emitted ---\n%s\n--- diags ---\n%v", emitted, diags)
+	}
+}
+
 func TestEmitSignalCLIDeleteOnDecision(t *testing.T) {
 	gw, diags := config.LoadBytes([]byte(`gateway {
   wireguard {

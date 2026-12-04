@@ -518,6 +518,10 @@ func exampleValue(t reflect.Type, fieldName string) string {
 			return `"example reason"`
 		}
 		return `"example"`
+	case reflect.Map:
+		if fieldName == "headers" && t.Key().Kind() == reflect.String && t.Elem().Kind() == reflect.String {
+			return "{\n    \"DD-API-KEY\"         = \"api_key\"\n    \"DD-APPLICATION-KEY\" = \"app_key\"\n  }"
+		}
 	case reflect.Bool:
 		return "true"
 	case reflect.Int, reflect.Int32, reflect.Int64:
