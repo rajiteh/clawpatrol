@@ -246,6 +246,8 @@ export type RuleSummary = {
     policy?: string;
     cache_ttl?: number;
   }>;
+  // `destinations` of a `net` rule: hosts, wildcards and CIDRs.
+  destinations?: string[];
   // CEL condition string. Empty for catch-all rules. Variables
   // exposed depend on the family: http.{method, path, query,
   // headers, body, body_json}, sql.{verb, tables, function,

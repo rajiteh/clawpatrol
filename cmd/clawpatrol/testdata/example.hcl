@@ -92,6 +92,29 @@ rule "ssh-exec-allowed" {
   verdict   = "allow"
 }
 
+// Relayed flows that no endpoint above claims. Declaring a net
+// endpoint turns on the flow firewall: such a flow needs an allow rule.
+endpoint "net" "egress" {}
+
+credential "passthrough" "egress" {
+  endpoint = net.egress
+}
+
+rule "egress-allow" {
+  endpoint     = net.egress
+  verdict      = "allow"
+  destinations = ["*.pypi.org:443", "udp://pool.ntp.org:123", "192.0.2.0/24:5432"]
+}
+
+// At equal priority a deny beats an allow, so this carves one address
+// out of the range above.
+rule "egress-no-db-primary" {
+  endpoint     = net.egress
+  verdict      = "deny"
+  destinations = ["192.0.2.10:5432"]
+  reason       = "the primary database is reached through an endpoint"
+}
+
 profile "default" {
-  credentials = [bearer_token.github, ssh_key.build-host-key]
+  credentials = [bearer_token.github, ssh_key.build-host-key, passthrough.egress]
 }

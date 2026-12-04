@@ -156,6 +156,9 @@ func dumpDefaults(d *Defaults) map[string]any {
 	if d.HumanOnTimeout != "" {
 		out["human_on_timeout"] = d.HumanOnTimeout
 	}
+	if d.FlowNameTTL != "" {
+		out["flow_name_ttl"] = d.FlowNameTTL
+	}
 	return out
 }
 

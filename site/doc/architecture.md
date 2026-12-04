@@ -341,9 +341,13 @@ agent’s resolver setting (any port-53 datagram reaches the
 gateway). For VIP-bound hostnames it returns the allocated VIP.
 For any other A or AAAA query, the gateway resolves the name with
 its own resolver and builds the answer itself, so unrelated traffic
-flows unchanged. Other record types go to the resolver the agent
-asked, but only when the relay may dial that address. HTTPS and SVCB
-queries get an empty answer.
+flows unchanged. Each such answer also records the name for the
+addresses it gave. The `net` rules use these names to label relayed
+flows (see "Flow firewall" below). Other record types go to the
+resolver the agent asked, but only when the relay may dial that
+address. For a profile with a `net` endpoint, that relay is also a
+UDP flow to the resolver on port 53 and needs an allow rule. HTTPS
+and SVCB queries get an empty answer.
 
 When the agent dials the VIP, the WG forwarder routes any port on
 that IP into the matching endpoint runtime, which recovers the
@@ -375,6 +379,10 @@ summary:
 | any port, dst is VIP | VIP-bound endpoint runtime (today: `ssh`, `clickhouse_native` reached by hostname)       |
 | `else`               | direct-IP endpoint lookup; falls through to transparent TCP relay when no plugin claims  |
 
+The transparent relay, the unknown-host splice and the UDP relay
+apply `relay_destinations` first and then, when the peer's profile
+reaches a `net` endpoint, the `net` rules.
+
 If no endpoint plugin claims the destination, the gateway falls
 back to a transparent relay: it dials the real destination IP and
 pipes bytes both ways. `defaults.unknown_host` (`passthrough` by
@@ -392,5 +400,22 @@ an ICMP port unreachable, since that is QUIC / HTTP-3, which the
 gateway never inspects and which would otherwise carry an intercepted
 host's HTTPS past its rules (clients see a connection refused and
 fall back to TCP/443 at once); any other UDP from an onboarded peer
-(NTP, a custom protocol) is relayed to the real destination without
-policy evaluation. UDP is not part of the policy surface.
+(NTP, a custom protocol) is relayed to the real destination. For a
+profile with no `net` endpoint, this UDP relay has no rule evaluation.
+
+### Flow firewall
+
+A `net` endpoint turns on rules for the flows that no other endpoint
+claims: the transparent TCP relay, the UDP relay, and the splice for
+`unknown_host = "passthrough"`. When the peer's profile reaches a
+`net` endpoint, such a flow needs an allow rule from one of the
+profile's `net` endpoints. A profile with no `net` endpoint is not
+enforced. A denied flow is closed. A denied UDP flow on the tsnet
+transport also gets an ICMP unreachable.
+
+The rules see the protocol, the destination address and port, and
+names. For TCP port 443 the name is the SNI, because the gateway
+routes that port by SNI before the relay runs. The splice resolves
+the SNI and runs the rules on each address. For other flows the
+names are the ones the gateway's DNS answers gave the destination
+address. See [Rules](/docs/rules) for the syntax.
