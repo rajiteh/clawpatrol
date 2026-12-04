@@ -1223,7 +1223,7 @@ func (w *webMux) apiPluginApprove(rw http.ResponseWriter, r *http.Request) {
 // itself.
 type RuleSummary struct {
 	Name       string                `json:"name"`
-	Family     string                `json:"family"` // "http" | "sql" | "k8s"
+	Family     string                `json:"family"` // "http" | "sql" | "k8s" | "net"
 	Endpoint   string                `json:"endpoint"`
 	Profile    string                `json:"profile,omitempty"`
 	Priority   int                   `json:"priority,omitempty"`
@@ -1233,6 +1233,8 @@ type RuleSummary struct {
 	Verdict    string                `json:"verdict,omitempty"`
 	Reason     string                `json:"reason,omitempty"`
 	Approve    []config.ApproveStage `json:"approve,omitempty"`
+	// Destinations is the `destinations` list of a `net` rule.
+	Destinations []string `json:"destinations,omitempty"`
 }
 
 // apiRules returns every compiled rule across every profile, flattened
@@ -1270,18 +1272,23 @@ func (w *webMux) collectRuleSummaries(profileFilter string) []RuleSummary {
 		}
 		for epName, ep := range prof.Endpoints {
 			for _, r := range ep.Rules {
+				var dests []string
+				for _, d := range r.Destinations {
+					dests = append(dests, d.Raw)
+				}
 				out = append(out, RuleSummary{
-					Name:       r.Name,
-					Family:     ep.Family,
-					Endpoint:   epName,
-					Profile:    profileName,
-					Priority:   r.Priority,
-					Disabled:   r.Disabled,
-					Condition:  r.Condition,
-					Credential: r.Credential,
-					Verdict:    r.Outcome.Verdict,
-					Reason:     r.Outcome.Reason,
-					Approve:    r.Outcome.Approve,
+					Destinations: dests,
+					Name:         r.Name,
+					Family:       ep.Family,
+					Endpoint:     epName,
+					Profile:      profileName,
+					Priority:     r.Priority,
+					Disabled:     r.Disabled,
+					Condition:    r.Condition,
+					Credential:   r.Credential,
+					Verdict:      r.Outcome.Verdict,
+					Reason:       r.Outcome.Reason,
+					Approve:      r.Outcome.Approve,
 				})
 			}
 		}
