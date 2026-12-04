@@ -243,6 +243,7 @@ func (w *webMux) handler() http.Handler {
 func (w *webMux) routes() []webRoute {
 	return []webRoute{
 		{Method: http.MethodGet, Path: "/info", Auth: authPublic, Handler: w.serveInfo},
+		{Method: http.MethodGet, Path: "/readyz", Auth: authPublic, Handler: w.serveReadyz},
 		{Method: http.MethodGet, Path: "/ca.crt", Auth: authPublic, Handler: w.serveCA},
 		// /api/whoami + /api/agents are gone — superseded by /api/state.
 		// /api/status stays because DevicePage scopes it with ?profile=.
@@ -1307,6 +1308,10 @@ func (w *webMux) apiCredentialsSet(rw http.ResponseWriter, r *http.Request) {
 		http.Error(rw, "credential is OAuth-flow, use /api/oauth/start", 400)
 		return
 	}
+	if secret := w.g.k8sSecrets.SecretName(body.ID); secret != "" {
+		http.Error(rw, "credential reads Kubernetes Secret "+secret+"; change the Secret instead", http.StatusConflict)
+		return
+	}
 	defer w.lockCredentialSave(body.ID)()
 	verifier, hasVerifier := ent.Body.(runtime.CredentialVerifier)
 	// Snapshot the material before the write so an inconclusive probe
@@ -1475,11 +1480,29 @@ func (w *webMux) apiCredentialsClear(rw http.ResponseWriter, r *http.Request) {
 		http.Error(rw, err.Error(), 500)
 		return
 	}
-	if err := clearCredentialVerification(w.g.db, body.ID); err != nil {
-		log.Printf("credentials: clear verification for %s: %v", body.ID, err)
+	// A credential that reads a Kubernetes Secret keeps the verdict for
+	// that value; only the unused stored value goes.
+	if !w.g.k8sSecrets.Has(body.ID) {
+		if err := clearCredentialVerification(w.g.db, body.ID); err != nil {
+			log.Printf("credentials: clear verification for %s: %v", body.ID, err)
+		}
 	}
 	w.bustStateCache()
 	writeJSON(rw, map[string]any{"ok": true})
+}
+
+// serveReadyz is the readiness probe. It fails until every Kubernetes
+// Secret that a credential references has a first result. The body does
+// not name Secrets; the gateway log does.
+func (w *webMux) serveReadyz(rw http.ResponseWriter, _ *http.Request) {
+	rw.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	rw.Header().Set("Cache-Control", "no-store")
+	if ok, pending := w.g.k8sSecrets.Ready(); !ok {
+		rw.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = fmt.Fprintf(rw, "waiting for %d Kubernetes Secrets\n", len(pending))
+		return
+	}
+	_, _ = io.WriteString(rw, "ok\n")
 }
 
 // lookupOAuthFlow finds the OAuth flow for a credential bare name in
