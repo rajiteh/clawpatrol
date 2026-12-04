@@ -131,6 +131,9 @@ func runOneFixture(policy *config.CompiledPolicy, path string) (bool, string, er
 	if err := json.Unmarshal(body, &f); err != nil {
 		return false, "", err
 	}
+	if f.Action.Net != nil {
+		return runNetFixture(policy, &f)
+	}
 	ep, err := f.ResolveEndpoint(policy)
 	if err != nil {
 		return false, "", err
@@ -157,6 +160,48 @@ func runOneFixture(policy *config.CompiledPolicy, path string) (bool, string, er
 	cr := runtime.MatchRequest(ep, req)
 	got := MatchFromCompiledRule(cr, ep)
 
+	if matchEquals(got, f.Match) {
+		return true, "", nil
+	}
+	return false, formatMismatch(got, f.Match), nil
+}
+
+// runNetFixture replays a `net` action: the profile's merged `net`
+// rules decide, as on the gateway's relay paths.
+func runNetFixture(policy *config.CompiledPolicy, f *Fixture) (bool, string, error) {
+	if !policy.NetEnabled {
+		return false, "", fmt.Errorf("net action: the policy declares no net endpoint")
+	}
+	if v := f.Match.Verdict; v != "allow" && v != "deny" {
+		return false, "", fmt.Errorf("net action: match.verdict %q must be allow or deny", v)
+	}
+	profile := f.Action.Profile
+	if policy.DeclaresProfiles() {
+		if profile == "" {
+			return false, "", fmt.Errorf("net action: action.profile is required, the policy declares profiles")
+		}
+		if _, ok := policy.Profiles[profile]; !ok {
+			return false, "", fmt.Errorf("net action: profile %q not in compiled policy", profile)
+		}
+	}
+	if !policy.NetEnforcedFor(profile) {
+		return false, "", fmt.Errorf("net action: profile %q reaches no net endpoint, so no net rule applies", profile)
+	}
+	flow, err := f.Action.Net.Flow()
+	if err != nil {
+		return false, "", err
+	}
+	d := runtime.MatchNetFlow(policy.NetRulesFor(profile), flow)
+	got := Match{Verdict: "deny", Reason: d.Reason}
+	if d.Allow {
+		got.Verdict = "allow"
+	}
+	if d.Rule != nil {
+		got.Rule = d.Rule.Name
+		if name := netRuleEndpoint(policy, profile, d.Rule.Name); name != "" {
+			got.Endpoint = config.NetFamily + "." + name
+		}
+	}
 	if matchEquals(got, f.Match) {
 		return true, "", nil
 	}

@@ -1,0 +1,17 @@
+{
+  "action": {
+    "peer_ip": "10.55.0.2",
+    "profile": "default",
+    "net": {
+      "proto": "tcp",
+      "dst_ip": "192.0.2.10",
+      "dst_port": 5432
+    }
+  },
+  "match": {
+    "verdict": "deny",
+    "rule": "egress-no-db-primary",
+    "endpoint": "net.egress",
+    "reason": "the primary database is reached through an endpoint"
+  }
+}
