@@ -34,6 +34,14 @@ type CompiledPolicy struct {
 	// DNS-learned host name outlives its answer TTL.
 	FlowNameTTL time.Duration
 
+	// NetEnabled is true when the policy declares a `net` endpoint.
+	// See NetEnforcedFor for the peers the `net` rules apply to.
+	NetEnabled bool
+
+	// NetRules holds the rules of every `net` endpoint, in evaluation
+	// order. A single-tenant policy (no profiles) evaluates these.
+	NetRules []*CompiledRule
+
 	LLMCacheTTL    int
 	HumanTimeout   int
 	HumanOnTimeout string
@@ -65,14 +73,6 @@ type CompiledPolicy struct {
 	// pointers into the same Entity records, no copies.
 	Approvers   map[string]*Entity
 	Credentials map[string]*Entity
-
-	// NetEnabled is true when the policy declares a `net` endpoint.
-	// See NetEnforcedFor for the peers the `net` rules apply to.
-	NetEnabled bool
-
-	// NetRules holds the rules of every `net` endpoint, in evaluation
-	// order. A single-tenant policy (no profiles) evaluates these.
-	NetRules []*CompiledRule
 }
 
 // CompiledProfile binds an identity to the endpoint set its requests
