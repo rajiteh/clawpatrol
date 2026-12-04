@@ -1,0 +1,20 @@
+{
+  "action": {
+    "peer_ip": "10.55.0.2",
+    "profile": "default",
+    "net": {
+      "proto": "udp",
+      "dst_ip": "203.0.113.123",
+      "dst_port": 123,
+      "dst_host": "pool.ntp.org",
+      "dst_hosts": [
+        "pool.ntp.org"
+      ]
+    }
+  },
+  "match": {
+    "verdict": "allow",
+    "rule": "egress-allow",
+    "endpoint": "net.egress"
+  }
+}

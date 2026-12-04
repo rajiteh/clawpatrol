@@ -109,7 +109,7 @@ type Gateway struct {
 	Settings *GatewaySettings `hcl:"gateway,block"`
 
 	// Defaults holds the optional `defaults { ... }` block with the
-	// policy defaults (unknown_host, unknown_peer, relay_*, llm_*, human_*). nil when the
+	// policy defaults (unknown_host, unknown_peer, relay_*, flow_name_ttl, llm_*, human_*). nil when the
 	// block is absent — every field has a built-in default.
 	Defaults *Defaults `hcl:"defaults,block"`
 
@@ -430,6 +430,13 @@ type Defaults struct {
 	// HumanOnTimeout is the default outcome when a human approver
 	// does not answer before timeout. "deny" or "allow".
 	HumanOnTimeout string `hcl:"human_on_timeout,optional"`
+
+	// FlowNameTTL is how long a host name learned from a gateway DNS
+	// answer stays attached to its address after the answer TTL ends.
+	// `net` rules match host entries against these names. Duration
+	// format, for example "10m" (the default). "0s" keeps a name only
+	// for the answer TTL.
+	FlowNameTTL string `hcl:"flow_name_ttl,optional"`
 }
 
 // IsWireGuardEnabled reports whether the operator declared a

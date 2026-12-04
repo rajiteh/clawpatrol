@@ -87,6 +87,16 @@ Non-credentialled traffic is outside the security surface. If the
 agent bypasses the tunnel, it gets the same internet it would have
 without Claw Patrol — no credential leaks, just no protection.
 
+A `net` endpoint puts the relayed flows inside the policy: for a
+profile that reaches one, the gateway relays a TCP or UDP flow that no
+endpoint claims only when a `net` rule allows it (see
+[Rules](/docs/rules)). A profile with no `net` endpoint is not
+enforced, so give every profile that needs the firewall a `net`
+endpoint. This firewall covers only
+traffic that goes through the gateway. Traffic that leaves the agent
+host on another interface, for example the VPC CNI `v4if0` interface,
+is outside it. The gateway does not relay ICMP to external hosts.
+
 `defaults.unknown_host` decides what happens to HTTPS whose SNI
 matches no declared endpoint: `passthrough` (default) splices it
 unchanged, `deny` hangs up at the ClientHello, and `inspect`

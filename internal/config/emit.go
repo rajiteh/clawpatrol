@@ -301,6 +301,9 @@ func emitDefaultsBlock(body *hclwrite.Body, d *Defaults) {
 	if d.HumanOnTimeout != "" {
 		b.SetAttributeValue("human_on_timeout", cty.StringVal(d.HumanOnTimeout))
 	}
+	if d.FlowNameTTL != "" {
+		b.SetAttributeValue("flow_name_ttl", cty.StringVal(d.FlowNameTTL))
+	}
 }
 
 // emitGroup walks p.Order, filters by kind, and emits each entry's
