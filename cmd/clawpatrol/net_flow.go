@@ -186,7 +186,8 @@ func netRuleEndpoint(policy *config.CompiledPolicy, profile, rule string) string
 func (g *Gateway) isGatewayAddr(ip netip.Addr) bool {
 	ip = ip.Unmap()
 	if wg := globalWG; wg != nil && wg.serverIP.IsValid() {
-		if ip == wg.serverIP || ip == wg6FromV4(wg.serverIP) {
+		// canonicalPeerIP maps the gateway's fd77:: address to its IPv4.
+		if c, err := netip.ParseAddr(canonicalPeerIP(ip.String())); err == nil && c == wg.serverIP {
 			return true
 		}
 	}

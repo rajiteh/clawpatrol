@@ -191,6 +191,20 @@ func TestNetFlowDecisionSkipsGatewayAddress(t *testing.T) {
 	}
 }
 
+// The gateway's WireGuard address, in either family, is not subject to
+// net rules.
+func TestNetFlowDecisionSkipsWGAddress(t *testing.T) {
+	g, _, _ := netFlowTestGateway(t, &tableResolver{})
+	prev := globalWG
+	globalWG = &WGServer{serverIP: netip.MustParseAddr("10.55.0.1")}
+	t.Cleanup(func() { globalWG = prev })
+	for addr, want := range map[string]bool{"10.55.0.1": true, "fd77::1": true, "fd77::2": false, "10.55.0.2": false} {
+		if got := g.isGatewayAddr(netip.MustParseAddr(addr)); got != want {
+			t.Errorf("isGatewayAddr(%s) = %v, want %v", addr, got, want)
+		}
+	}
+}
+
 // The floor runs first: a destination it refuses is refused even when
 // a net rule allows it, and the event names the floor's reason.
 func TestWgRelayNetFloorFirst(t *testing.T) {
