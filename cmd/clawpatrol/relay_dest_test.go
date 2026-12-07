@@ -409,7 +409,7 @@ func TestSpliceRefusesSNIResolvingToMetadata(t *testing.T) {
 
 	agent, gw := net.Pipe()
 	defer func() { _ = agent.Close() }()
-	g.splice(gw, "metadata.internal")
+	g.splice(gw, "metadata.internal", false)
 
 	for _, asked := range d.asked {
 		t.Errorf("dialer was asked for %q; the destination is refused, so nothing should be dialled", asked)
@@ -433,7 +433,7 @@ func TestSpliceDialsCheckedAddressForPublicSNI(t *testing.T) {
 
 	agent, gw := net.Pipe()
 	defer func() { _ = agent.Close() }()
-	g.splice(gw, "example.test")
+	g.splice(gw, "example.test", false)
 
 	if len(d.asked) != 1 || d.asked[0] != "93.184.216.34:443" {
 		t.Fatalf("dialer asked = %v, want [93.184.216.34:443]", d.asked)
