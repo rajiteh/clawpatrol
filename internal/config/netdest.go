@@ -69,7 +69,7 @@ func ParseNetDestination(raw string) (NetDestination, error) {
 	case strings.Contains(target, "/"):
 		p, err := netip.ParsePrefix(target)
 		if err != nil {
-			return d, fmt.Errorf("bad CIDR %q: %v", target, err)
+			return d, fmt.Errorf("bad CIDR %q: %w", target, err)
 		}
 		if p.Masked() != p {
 			return d, fmt.Errorf("CIDR %q has host bits set; write it as %s", target, p.Masked())
