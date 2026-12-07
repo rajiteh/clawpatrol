@@ -1,0 +1,16 @@
+{
+  "action": {
+    "peer_ip": "10.55.0.2",
+    "profile": "default",
+    "net": {
+      "proto": "tcp",
+      "dst_ip": "192.0.2.20",
+      "dst_port": 5432
+    }
+  },
+  "match": {
+    "verdict": "allow",
+    "rule": "egress-allow",
+    "endpoint": "net.egress"
+  }
+}

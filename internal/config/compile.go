@@ -30,6 +30,18 @@ type CompiledPolicy struct {
 	RelayDestinations string
 	RelayAllowCIDRs   []netip.Prefix
 
+	// FlowNameTTL is defaults.flow_name_ttl, parsed. It is how long a
+	// DNS-learned host name outlives its answer TTL.
+	FlowNameTTL time.Duration
+
+	// NetEnabled is true when the policy declares a `net` endpoint.
+	// See NetEnforcedFor for the peers the `net` rules apply to.
+	NetEnabled bool
+
+	// NetRules holds the rules of every `net` endpoint, in evaluation
+	// order. A single-tenant policy (no profiles) evaluates these.
+	NetRules []*CompiledRule
+
 	LLMCacheTTL    int
 	HumanTimeout   int
 	HumanOnTimeout string
@@ -100,6 +112,10 @@ type CompiledProfile struct {
 	HostPatterns        []HostPattern
 	EndpointCredentials map[string][]*CompiledCredential
 	HITLAsyncGrants     bool
+
+	// NetRules is the union of the rules of every `net` endpoint the
+	// profile reaches, in evaluation order (see sortNetRules).
+	NetRules []*CompiledRule
 }
 
 // HostPattern is one wildcard host binding inside a CompiledProfile.
@@ -266,6 +282,11 @@ type CompiledRule struct {
 	Credential string
 	Matcher    match.Matcher
 	Outcome    Outcome
+
+	// Destinations is the parsed `destinations` list of a `net` rule.
+	// A flow must match one entry, when any are set, before the
+	// matcher runs.
+	Destinations []NetDestination
 }
 
 // Outcome captures a rule's verdict + (when applicable) approve chain.
@@ -316,7 +337,12 @@ func Compile(gw *Gateway) (*CompiledPolicy, error) {
 	if err := validateUnknownPeer(d.UnknownPeer); err != nil {
 		return nil, err
 	}
+	flowNameTTL, err := parseFlowNameTTL(d.FlowNameTTL)
+	if err != nil {
+		return nil, err
+	}
 	cp := &CompiledPolicy{
+		FlowNameTTL:       flowNameTTL,
 		UnknownHost:       d.UnknownHost,
 		UnknownPeer:       d.UnknownPeer,
 		RelayDestinations: d.RelayDestinations,
@@ -390,6 +416,9 @@ func Compile(gw *Gateway) (*CompiledPolicy, error) {
 	if err := validateUnknownInspect(cp); err != nil {
 		return nil, err
 	}
+	if err := validateNetEndpoints(cp); err != nil {
+		return nil, err
+	}
 
 	// Sort each endpoint's rules by priority descending. Ties keep
 	// declaration order (stable sort) so the source-order intent
@@ -408,6 +437,8 @@ func Compile(gw *Gateway) (*CompiledPolicy, error) {
 			}
 		}
 	}
+
+	ruleOrder := declarationOrder(p, KindRule)
 
 	// Build per-profile views. A profile names credentials; endpoint
 	// membership is the transitive closure profile → credential →
@@ -488,8 +519,10 @@ func Compile(gw *Gateway) (*CompiledPolicy, error) {
 		// alphabetically for determinism.
 		dedupePatterns(&profile.HostPatterns)
 		sortHostPatterns(profile.HostPatterns)
+		profile.NetRules = mergeNetRules(profile.Endpoints, ruleOrder)
 		cp.Profiles[name] = profile
 	}
+	cp.NetRules = mergeNetRules(cp.Endpoints, ruleOrder)
 
 	if err := compileUnknownPeerProfile(cp); err != nil {
 		return nil, err
@@ -599,6 +632,23 @@ func parseRelayAllowCIDRs(values []string) ([]netip.Prefix, error) {
 		out = append(out, p)
 	}
 	return out, nil
+}
+
+// DefaultFlowNameTTL is defaults.flow_name_ttl when unset.
+const DefaultFlowNameTTL = 10 * time.Minute
+
+func parseFlowNameTTL(value string) (time.Duration, error) {
+	if strings.TrimSpace(value) == "" {
+		return DefaultFlowNameTTL, nil
+	}
+	d, err := time.ParseDuration(strings.TrimSpace(value))
+	if err != nil {
+		return 0, fmt.Errorf("defaults.flow_name_ttl %q: %w", value, err)
+	}
+	if d < 0 {
+		return 0, fmt.Errorf("defaults.flow_name_ttl %q must not be negative", value)
+	}
+	return d, nil
 }
 
 func validateUnknownPeer(value string) error {

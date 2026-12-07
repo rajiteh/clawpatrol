@@ -30,7 +30,7 @@ Operational settings live under the required top-level `gateway { ... }` block. 
 |-----------|------|----------|-------------|
 | `schema_version` | `int` | no | The config grammar this file targets. The gateway accepts a range of versions and rejects anything newer than it understands with an upgrade error. Omitting it loads as legacy grammar (version 0) with a deprecation warning. |
 | `gateway` | `block` | yes | Carries every operational scalar and the two transport sub-blocks. Required: configs missing the block fail to load. |
-| `defaults` | `block` | no | Holds the optional `defaults { ... }` block with the policy defaults (unknown_host, unknown_peer, relay_*, llm_*, human_*). nil when the block is absent — every field has a built-in default. |
+| `defaults` | `block` | no | Holds the optional `defaults { ... }` block with the policy defaults (unknown_host, unknown_peer, relay_*, flow_name_ttl, llm_*, human_*). nil when the block is absent — every field has a built-in default. |
 | `plugin` | `block` | no | Lists every `plugin "<name>" { source = "..." }` block at the top of the file. The loader spawns each subprocess (and registers its declared types) before running pass-1 symbol building, so plugin-supplied (kind, type) pairs are available by the time policy blocks are dispatched. |
 
 ## `gateway { ... }`
@@ -615,7 +615,7 @@ credential "telegram_bot_token" "example" {}
 
 Block syntax: `endpoint "<type>" "<name>" { ... }`
 
-Registered types: [`clickhouse_https`](#endpoint-clickhousehttps), [`clickhouse_native`](#endpoint-clickhousenative), [`https`](#endpoint-https), [`kubernetes`](#endpoint-kubernetes), [`openai_codex_https`](#endpoint-openaicodexhttps), [`postgres`](#endpoint-postgres), [`ssh`](#endpoint-ssh).
+Registered types: [`clickhouse_https`](#endpoint-clickhousehttps), [`clickhouse_native`](#endpoint-clickhousenative), [`https`](#endpoint-https), [`kubernetes`](#endpoint-kubernetes), [`net`](#endpoint-net), [`openai_codex_https`](#endpoint-openaicodexhttps), [`postgres`](#endpoint-postgres), [`ssh`](#endpoint-ssh).
 
 ### `endpoint "clickhouse_https" "<name>"`
 
@@ -703,6 +703,29 @@ Family: `k8s`.
 
 ```hcl
 endpoint "kubernetes" "example" {}
+```
+
+### `endpoint "net" "<name>"`
+
+The firewall for flows that no other endpoint claims:
+plain TCP and UDP the gateway relays to the address the agent dialed.
+It has no attributes. Rules attach to it with `endpoint = net.<name>`
+and list the flows they cover in `destinations`.
+
+A profile that reaches a `net` endpoint, through a `passthrough`
+credential, gets default deny: a relayed flow is dropped unless a
+`net` rule in the profile allows it. A profile with no `net` endpoint
+is not enforced. The
+relay_destinations floor still runs first, and DNS to the gateway is
+never filtered. Do not name a `net` endpoint `unknown`; that name
+belongs to endpoint "https" "unknown".
+
+Family: `net`.
+
+_No configurable attributes._
+
+```hcl
+endpoint "net" "example" {}
 ```
 
 ### `endpoint "openai_codex_https" "<name>"`
@@ -839,6 +862,7 @@ been inferred from the endpoint refs.
 | `verdict` | `string` | no | The outcome when the rule matches. Set exactly one of `verdict` (`"allow"` / `"deny"`) or `approve`. |
 | `reason` | `string` | no | The operator-facing explanation recorded when the rule matches. |
 | `approve` | `[]ref(approver)` | no | A list of bare-name approver references. The approvers run in order; the request is allowed only if every stage approves. Set this *or* `verdict`, not both. |
+| `destinations` | `[]string` | no | Lists the flows a rule on a `net` endpoint covers. Each entry is `[proto://]<host \| *.suffix \| cidr>[:<ports>]`: proto is `tcp` (the default) or `udp`; ports is one port, a range (`8000-9000`) or a comma list, and any port when omitted. Write an IPv6 prefix with a port as `[2001:db8::/32]:443`. A host entry matches the names the gateway's DNS answers gave the destination address. TCP port 443 is routed by SNI before the `net` rules run, so there the SNI names the dialed host and is the only name a host entry matches. A flow matches when it matches any entry and the `condition`, if set. Only valid on `net` endpoints. |
 
 ```hcl
 rule {}

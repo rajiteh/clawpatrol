@@ -65,6 +65,18 @@ type RuleBody struct {
 	// approvers run in order; the request is allowed only if every
 	// stage approves. Set this *or* `verdict`, not both.
 	Approve cty.Value `hcl:"approve,optional"`
+
+	// Destinations lists the flows a rule on a `net` endpoint covers.
+	// Each entry is `[proto://]<host | *.suffix | cidr>[:<ports>]`:
+	// proto is `tcp` (the default) or `udp`; ports is one port, a range
+	// (`8000-9000`) or a comma list, and any port when omitted. Write an
+	// IPv6 prefix with a port as `[2001:db8::/32]:443`. A host entry
+	// matches the names the gateway's DNS answers gave the destination
+	// address. TCP port 443 is routed by SNI before the `net` rules run,
+	// so there the SNI names the dialed host and is the only name a host
+	// entry matches. A flow matches when it matches any entry and the
+	// `condition`, if set. Only valid on `net` endpoints.
+	Destinations []string `hcl:"destinations,optional"`
 }
 
 // Rule is the canonical, family-stamped record stored in
@@ -80,6 +92,8 @@ type Rule struct {
 	Verdict    string                `json:"verdict,omitempty"` // "allow" | "deny" | "" (when Approve is set)
 	Reason     string                `json:"reason,omitempty"`
 	Approve    []config.ApproveStage `json:"approve,omitempty"`
+
+	Destinations []string `json:"destinations,omitempty"`
 }
 
 // Compile lowers a built rule into the runtime-friendly *CompiledRule
@@ -94,13 +108,22 @@ func (r *Rule) Compile() (*config.CompiledRule, []string, error) {
 	if err != nil {
 		return nil, nil, fmt.Errorf("condition: %w", err)
 	}
+	var dests []config.NetDestination
+	for _, raw := range r.Destinations {
+		d, err := config.ParseNetDestination(raw)
+		if err != nil {
+			return nil, nil, fmt.Errorf("destinations entry %q: %w", raw, err)
+		}
+		dests = append(dests, d)
+	}
 	return &config.CompiledRule{
-		Name:       r.Name,
-		Priority:   r.Priority,
-		Disabled:   r.Disabled,
-		Condition:  r.Condition,
-		Credential: r.Credential,
-		Matcher:    matcher,
+		Destinations: dests,
+		Name:         r.Name,
+		Priority:     r.Priority,
+		Disabled:     r.Disabled,
+		Condition:    r.Condition,
+		Credential:   r.Credential,
+		Matcher:      matcher,
 		Outcome: config.Outcome{
 			Verdict: r.Verdict,
 			Reason:  r.Reason,
@@ -230,6 +253,43 @@ func validate(body any, name string, ctx *config.BuildCtx) hcl.Diagnostics {
 		})
 	}
 
+	diags = append(diags, validateNet(rb, name, fam, hasApprove, ctx)...)
+	return diags
+}
+
+// validateNet checks the attributes that are specific to rules on
+// `net` endpoints, and rejects `destinations` everywhere else.
+func validateNet(rb *RuleBody, name, fam string, hasApprove bool, ctx *config.BuildCtx) hcl.Diagnostics {
+	var diags hcl.Diagnostics
+	errf := func(summary, detail string) {
+		diags = append(diags, &hcl.Diagnostic{
+			Severity: hcl.DiagError,
+			Summary:  summary,
+			Detail:   detail,
+			Subject:  &ctx.Block.DefRange,
+		})
+	}
+	if fam != config.NetFamily {
+		if len(rb.Destinations) > 0 && fam != "" {
+			errf(fmt.Sprintf("destinations on non-net rule %q", name),
+				fmt.Sprintf("`destinations` is valid only on rules for `net` endpoints; rule %q targets family %q.", name, fam))
+		}
+		return diags
+	}
+	if hasApprove {
+		errf(fmt.Sprintf("approve on net rule %q", name),
+			"Rules on `net` endpoints take `verdict = \"allow\"` or `verdict = \"deny\"`; `approve` is not supported.")
+	}
+	if rb.Credential != "" {
+		errf(fmt.Sprintf("credential pin on net rule %q", name),
+			"Rules on `net` endpoints cannot pin a credential: a relayed flow carries none.")
+	}
+	for _, raw := range rb.Destinations {
+		if _, err := config.ParseNetDestination(raw); err != nil {
+			errf(fmt.Sprintf("Invalid destinations entry on rule %q", name),
+				fmt.Sprintf("Rule %q destinations entry %q: %v.", name, raw, err))
+		}
+	}
 	return diags
 }
 
@@ -254,6 +314,8 @@ func build(body any, name string, ctx *config.BuildCtx) (any, hcl.Diagnostics) {
 		Credential: rb.Credential,
 		Verdict:    rb.Verdict,
 		Reason:     rb.Reason,
+
+		Destinations: rb.Destinations,
 	}
 
 	// Approve chain.
@@ -341,6 +403,9 @@ func emitRule(body any, _ string, b *hclwrite.Body) {
 	}
 	if r.Condition != "" {
 		b.SetAttributeValue("condition", cty.StringVal(r.Condition))
+	}
+	if len(r.Destinations) > 0 {
+		b.SetAttributeValue("destinations", config.StringListVal(r.Destinations))
 	}
 	if r.Verdict != "" {
 		b.SetAttributeValue("verdict", cty.StringVal(r.Verdict))

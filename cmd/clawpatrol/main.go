@@ -1028,6 +1028,7 @@ func (g *Gateway) reloadConfigFromFileLocked(path string) error {
 		warnShadowedCredentialSecrets(g.db, g.k8sSecrets, policy)
 	}
 	g.policy.Store(policy)
+	applyNetPolicy(policy)
 	registerOAuthCredentials(g.oauth, policy)
 	g.connIdx.Store(runtime.BuildConnIndex(policy))
 	if g.tunnels != nil {
@@ -2118,7 +2119,7 @@ func (g *Gateway) handle(raw net.Conn, dstIP string, dstPort uint16) {
 			g.mitmHTTPSWithCertHost(c, host, host, ep)
 			return
 		default:
-			g.splice(c, host)
+			g.splice(c, host, true)
 			return
 		}
 	}
@@ -2155,7 +2156,7 @@ func (g *Gateway) handle(raw net.Conn, dstIP string, dstPort uint16) {
 	// either an unknown family or a family without an HTTPS
 	// transport — splice through.
 	log.Printf("endpoint %s family %q: no https-mitm transport; passthrough", ep.Name, ep.Family)
-	g.splice(c, host)
+	g.splice(c, host, false)
 }
 
 func (g *Gateway) shouldHandleHTTPSMITM(c net.Conn, dstIP string, dstPort uint16) bool {
@@ -2581,9 +2582,30 @@ func profileHasEndpoint(policy *config.CompiledPolicy, profile, endpoint string)
 // the gateway as an ordinary TLS connection to any address on :443, so
 // without the classification the SNI is a way to ask the gateway to
 // dial a name only it can resolve.
-func (g *Gateway) splice(c net.Conn, host string) {
+//
+// With applyNet, the `net` rules also run on each resolved address,
+// with the SNI as the flow's only name (unknown_host = "passthrough").
+func (g *Gateway) splice(c net.Conn, host string, applyNet bool) {
 	start := time.Now()
-	up, err := g.dialRelayHost(context.Background(), host, 443)
+	pip := peerIP(c)
+	var nv netVerdict
+	var check func(netip.Addr) error
+	if applyNet {
+		// Every address must be allowed. The event keeps the verdict of
+		// the first address, or of the one refused.
+		checked := false
+		check = func(ip netip.Addr) error {
+			v := g.netFlowDecision(pip, config.NetProtoTCP, ip, 443, host)
+			if !checked || !v.allow {
+				nv, checked = v, true
+			}
+			if !v.allow {
+				return &netFlowRefusal{reason: v.reason}
+			}
+			return nil
+		}
+	}
+	up, err := g.dialRelayHostFor(context.Background(), host, 443, check)
 	if err != nil {
 		log.Printf("dial %s: %v", host, err)
 		// A refused destination is a decision; anything else is the
@@ -2593,13 +2615,22 @@ func (g *Gateway) splice(c net.Conn, host string) {
 		if errors.As(err, &refusal) {
 			action = "deny"
 		}
-		g.emit(Event{Mode: "splice", Host: host, AgentIP: g.onboard.AgentIPFor(peerIP(c)), Action: action, Reason: err.Error(), Ms: time.Since(start).Milliseconds()})
+		ev := Event{Mode: "splice", Host: host, AgentIP: g.onboard.AgentIPFor(pip), Action: action, Reason: err.Error(), Ms: time.Since(start).Milliseconds()}
+		var netRefusal *netFlowRefusal
+		if errors.As(err, &netRefusal) {
+			nv.apply(&ev)
+		} else {
+			nv.label(&ev)
+		}
+		g.emit(ev)
 		return
 	}
 	defer func() { _ = up.Close() }()
-	agentAddr := g.onboard.AgentIPFor(peerIP(c)) // capture BEFORE pipe — RemoteAddr() goes nil once netstack closes the conn
+	agentAddr := g.onboard.AgentIPFor(pip) // capture BEFORE pipe — RemoteAddr() goes nil once netstack closes the conn
 	in, out := pipeProgress(c, up, g.streamTracker(agentAddr, host))
-	g.emit(Event{Mode: "splice", Host: host, AgentIP: agentAddr, Action: "allow", In: in, Out: out, Ms: time.Since(start).Milliseconds()})
+	ev := Event{Mode: "splice", Host: host, AgentIP: agentAddr, Action: "allow", In: in, Out: out, Ms: time.Since(start).Milliseconds()}
+	nv.apply(&ev)
+	g.emit(ev)
 }
 
 // serveTSNetDirect handles a direct (non-PROXY) TLS connection in tsnet mode.
@@ -3990,6 +4021,7 @@ func runGateway(args []string) {
 	g.tunnels = NewTunnelManager(g.secrets, stateDir)
 	registerOAuthCredentials(oauthReg, policy)
 	g.policy.Store(policy)
+	applyNetPolicy(policy)
 	g.connIdx.Store(runtime.BuildConnIndex(policy))
 	g.tunnels.SetPolicy(context.Background(), policy)
 	// Sweep tunnel pods orphaned by a previous daemon lifetime (a
@@ -4010,8 +4042,8 @@ func runGateway(args []string) {
 	}
 	// Record types the gateway does not answer itself are relayed to
 	// the resolver the agent addressed, so that dial gets the same
-	// destination floor as every other relay.
-	dvip.SetRelayCheck(g.relayDestOK)
+	// checks as every other relay.
+	dvip.SetRelayCheck(g.dnsRelayCheck)
 	g.dnsvip = dvip
 	if err := g.dnsvip.RebuildFromPolicy(policy); err != nil {
 		log.Fatalf("dnsvip build: %v", err)
@@ -4166,6 +4198,14 @@ func runGateway(args []string) {
 					log.Printf("relay udp %s:%d: %v", dstIP, dstPort, err)
 					_ = c.Close()
 					return true
+				}
+				if ip, err := netip.ParseAddr(dstIP); err == nil {
+					pip := peerIP(c)
+					if v := g.netFlowDecision(pip, config.NetProtoUDP, ip, dstPort, ""); !v.allow {
+						g.emitUDPNetDeny(pip, netip.AddrPortFrom(ip.Unmap(), dstPort), v)
+						_ = c.Close()
+						return true
+					}
 				}
 			case udpDrop:
 				// Already refused by refuseUDPPort before an endpoint
@@ -4576,14 +4616,27 @@ func (g *Gateway) wgRelay(c net.Conn, dstIP string, dstPort int) {
 		}
 		return
 	}
+	dst, _ := netip.ParseAddr(dstIP)
+	nv := g.netFlowDecision(pip, config.NetProtoTCP, dst, uint16(dstPort), "")
+	if !nv.allow {
+		log.Printf("relay %s: %s", host, nv.reason)
+		if known {
+			ev := Event{Mode: "relay", AgentIP: agentPip, Agent: profile, Host: host, Ms: time.Since(start).Milliseconds()}
+			nv.apply(&ev)
+			g.sink.Emit(ev)
+		}
+		return
+	}
 	up, err := net.DialTimeout("tcp", net.JoinHostPort(dstIP, strconv.Itoa(dstPort)), relayDialTimeout)
 	if err != nil {
 		if known {
-			g.sink.Emit(Event{
+			ev := Event{
 				Mode: "relay", AgentIP: agentPip, Agent: profile,
-				Host: host, Action: "deny", Reason: err.Error(),
+				Host: host, Action: "error", Reason: err.Error(),
 				Ms: time.Since(start).Milliseconds(),
-			})
+			}
+			nv.label(&ev)
+			g.sink.Emit(ev)
 		}
 		return
 	}
@@ -4594,12 +4647,14 @@ func (g *Gateway) wgRelay(c net.Conn, dstIP string, dstPort int) {
 	}
 	rx, tx := pipeProgress(c, up, tracker)
 	if known {
-		g.sink.Emit(Event{
+		ev := Event{
 			Mode: "relay", AgentIP: agentPip, Agent: profile,
 			Host: host, Action: "allow",
 			In: rx, Out: tx,
 			Ms: time.Since(start).Milliseconds(),
-		})
+		}
+		nv.apply(&ev)
+		g.sink.Emit(ev)
 	}
 }
 
