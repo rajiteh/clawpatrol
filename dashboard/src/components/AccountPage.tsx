@@ -21,9 +21,11 @@ function Identity({ whoami }: { whoami: Whoami }) {
   const method =
     whoami.auth_method === "password"
       ? "password"
-      : whoami.auth_method === "tailscale"
-        ? "tailscale"
-        : null;
+      : whoami.auth_method === "oidc"
+        ? "SSO"
+        : whoami.auth_method === "tailscale"
+          ? "tailscale"
+          : null;
   return (
     <div className="flex flex-wrap items-center justify-between gap-3">
       <p className="text-sm text-text">
@@ -46,13 +48,13 @@ function NotLoggedIn() {
 }
 
 // LogoutControl is enabled only when the active session is one the
-// gateway can revoke — i.e. password auth. Tailnet allowlist hits
+// gateway can revoke — password or OIDC sessions. Tailnet allowlist hits
 // have no server-side session to clear (the operator's tailnet
 // identity is what's letting them in), so the button stays visible
 // but disabled with a tooltip explaining why.
 function LogoutControl({ whoami }: { whoami: Whoami }) {
   const method = whoami.auth_method;
-  const enabled = method === "password";
+  const enabled = method === "password" || method === "oidc";
   const title = enabled
     ? "Log out"
     : method === "tailscale"

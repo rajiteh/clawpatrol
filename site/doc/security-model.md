@@ -389,6 +389,31 @@ before the dashboard ever serves a request:
 clawpatrol gateway --set-dashboard-password '<pw>' gateway.hcl
 ```
 
+### OIDC login (oidc block)
+
+With an `oidc {}` block the root password is off. There is no
+first-run step, `/__login` refuses password `POST`s, and the gate
+accepts only sessions minted by an OIDC login. Sessions minted in one
+mode are refused in the other, so adding the block ends every
+password session.
+
+The login is an authorization code flow with PKCE (S256):
+
+- `/__oidc/start` stores a random state, nonce and PKCE verifier on
+  the gateway (10-minute lifetime, single use) and binds the state to
+  the browser with an `HttpOnly` cookie scoped to `/__oidc/`.
+- `/__oidc/callback` requires the state cookie to match the `state`
+  parameter. This stops login CSRF: a callback URL started in another
+  browser fails. It then redeems the code with the verifier and
+  verifies the ID token signature, issuer, audience, expiry and nonce.
+- Access requires the configured groups claim to contain an entry of
+  `allowed_groups`. The block fails to load with an empty list.
+- The session is the same opaque `cp_session` token as password mode,
+  with `Secure` set when `public_url` is https.
+
+The gateway does not check the IdP again during a session. A user
+removed at the IdP keeps access until `dashboard_session_ttl` ends.
+
 ### Tailnet operator allowlist (tailscale block)
 
 When the `tailscale {}` block is declared the gateway can additionally
@@ -412,7 +437,8 @@ wildcard never matches an agent.
 Allowlist auth composes with password auth: either gets a request
 in. The first-run password is still mandatory, so an operator can
 always fall back to it (and tests / break-glass paths don’t depend
-on a working tailnet).
+on a working tailnet). With an `oidc {}` block the allowlist composes
+with OIDC login the same way, and there is no password.
 
 ### Untagged-key prohibition
 

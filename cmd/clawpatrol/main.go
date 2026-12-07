@@ -378,6 +378,12 @@ type gatewayDialer interface {
 }
 
 type Gateway struct {
+	// oidcLogins holds pending dashboard OIDC logins and oidcProviders
+	// the discovered IdP. On the Gateway, not the webMux, because each
+	// listener has its own mux and a callback can land on any of them.
+	oidcLogins    oidcLoginStore
+	oidcProviders oidcProviderCache
+
 	// credSaveLocks serialises /api/credentials/set and /clear per
 	// credential id (value: *sync.Mutex). The save handler snapshots
 	// the stored slots, probes the provider and records the outcome;
@@ -1100,6 +1106,10 @@ func (t logTee) Write(p []byte) (int, error) {
 // The root password lives in clawpatrol.db, not in gateway.hcl —
 // so we resolve its presence by querying the DB.
 func logDashboardAuthState(db *sql.DB, cfg *config.Gateway) {
+	if o := cfg.OIDC(); o != nil {
+		log.Printf("dashboard auth: enabled (%s)", oidcAuthSummary(o))
+		return
+	}
 	_, rootSet, err := lookupDashboardUser(db, dashboardRootUsername)
 	if err != nil {
 		log.Printf("dashboard auth: UNKNOWN — lookup failed: %v", err)

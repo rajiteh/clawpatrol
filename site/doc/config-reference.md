@@ -55,6 +55,7 @@ The gateway block carries operational settings — listen addresses, the WireGua
 | `wireguard` | `block` | no | WireGuard, if present, enables the embedded userspace WireGuard server. Required block when running WG-mode deployments. |
 | `tailscale` | `block` | no | Tailscale, if present, enables the embedded tsnet node and the Tailscale control plane (OAuth key minting, exit-node routing). Both transports may be enabled simultaneously. |
 | `secrets` | `block` | no | Sets options for the secret sources that credential `secret` blocks read. Optional: every field has a default. |
+| `oidc` | `block` | no | OIDC, if present, replaces the dashboard root password with an OpenID Connect login. Requires public_url. |
 
 **Nested block `limits {}`:**
 
@@ -136,6 +137,23 @@ The body of `secrets { kubernetes { ... } }`.
 | Attribute | Type | Required | Description |
 |-----------|------|----------|-------------|
 | `refresh_interval` | `string` | no | The time between two reads of each Secret that a credential references. time.ParseDuration format. Default 30s. Minimum 1s. |
+
+**Nested block `oidc {}`:**
+
+The body of the `oidc { ... }` sub-block inside
+`gateway { ... }`. Presence of the block turns off the dashboard
+root password: `/__login` offers only the IdP login, and password
+sessions are refused. Peer API tokens and the tailnet operators
+allowlist are not affected.
+
+| Attribute | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `issuer` | `string` | yes | The IdP issuer URL. The gateway fetches `<issuer>/.well-known/openid-configuration` on first login. |
+| `client_id` | `string` | yes | The client registered at the IdP. The redirect URI to register is `<public_url>/__oidc/callback`. |
+| `client_secret` | `string` | no | Optional. Empty (and `$CLAWPATROL_OIDC_CLIENT_SECRET` unset) makes the gateway a public client that relies on PKCE alone. PKCE (S256) is sent in both modes. |
+| `scopes` | `[]string` | no | Requested at the IdP. Default `["openid", "email", "profile"]`. `openid` is added if missing. Add the scope your IdP needs to include the groups claim (often `groups`). |
+| `groups_claim` | `string` | no | Names the ID token claim that holds the user's groups. Default `groups`. The claim may be a string array or a single string. |
+| `allowed_groups` | `[]string` | yes | Lists the groups permitted to use the dashboard. A login passes when the groups claim contains any entry. Required: an empty list would let any IdP user in. |
 
 ## `profile "<name>" { ... }`
 
