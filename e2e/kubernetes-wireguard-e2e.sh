@@ -17,6 +17,7 @@ OVERLAY="${ROOT}/e2e/kubernetes-wireguard-e2e-overlay"
 DOCKERFILE="${ROOT}/Dockerfile"
 VARIANTS="${ROOT}/e2e/kubernetes-wireguard-e2e-variants.yaml"
 ADMISSION_POLICY="${ROOT}/examples/kubernetes/agent-bridge-mutatingadmissionpolicy.yaml"
+SECRETS_DIR="${OVERLAY}/secrets"
 
 CLUSTER_NAME="${CLAWPATROL_E2E_CLUSTER:-kind}"
 KUBE_CONTEXT="${CLAWPATROL_E2E_CONTEXT:-kind-${CLUSTER_NAME}}"
@@ -29,6 +30,7 @@ CHECK_ESCALATION="${CLAWPATROL_E2E_CHECK_ESCALATION:-1}"
 CHECK_VARIANTS="${CLAWPATROL_E2E_CHECK_VARIANTS:-1}"
 CHECK_ADMISSION="${CLAWPATROL_E2E_CHECK_ADMISSION:-1}"
 CHECK_LOCKDOWN="${CLAWPATROL_E2E_CHECK_LOCKDOWN:-1}"
+CHECK_SECRETS="${CLAWPATROL_E2E_CHECK_SECRETS:-1}"
 GOARCH_OVERRIDE="${CLAWPATROL_E2E_GOARCH:-}"
 
 # These are fixed by the overlay (images: transformer, namespaces, RBAC
@@ -80,6 +82,9 @@ Environment knobs:
   CLAWPATROL_E2E_CHECK_LOCKDOWN  set 0 to skip the strict egress policy checks
                                  of the lockdown component (skipped anyway when
                                  the CNI does not enforce NetworkPolicy)
+  CLAWPATROL_E2E_CHECK_SECRETS   set 0 to skip the Kubernetes Secret credential
+                                 checks (missing Role keeps /readyz at 503,
+                                 injection, refresh, deleted Secret)
   CLAWPATROL_E2E_GOARCH          override node arch for the Linux build
 
 Image tag, namespaces, peer TTL, and RBAC names live in the overlay
@@ -672,6 +677,113 @@ if [[ "${CHECK_EXPIRY}" == "1" ]]; then
     agent_exec sh -lc "test \"\$(curl -sS --max-time 10 'http://${HTTP_CLUSTER_IP}:8081/')\" = 'ok'" ||
     fail "tunnel did not work after the bridge re-enrolled"
   log "reaped peer recovered in-process: 0 container restarts, re-enrolled ${PEER_IP}"
+fi
+
+if [[ "${CHECK_SECRETS}" == "1" ]]; then
+  # A bearer_token credential reads the Secret e2e-k8s-token and stamps it on
+  # requests to the cluster API server (secrets/secrets.hcl). The Secret holds
+  # a token of secret-probe-a or secret-probe-b, and the API server names the
+  # ServiceAccount of the token it gets, so the agent sees which value the
+  # gateway injected. The agent has no token of its own.
+  SECRET_NAME="e2e-k8s-token"
+  SECRET_CRED="e2e-k8s-token"
+  gateway_log() { "${KUBECTL[@]}" -n "${GATEWAY_NS}" logs "${GATEWAY_POD}" -c gateway 2>/dev/null; }
+  gateway_log_has() { gateway_log | grep -Fq "$1"; }
+  gateway_ready() {
+    [[ "$("${KUBECTL[@]}" -n "${GATEWAY_NS}" get pod "${GATEWAY_POD}" \
+      -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null)" == "True" ]]
+  }
+  readyz_code() { gateway_exec curl -sS -o /dev/null -w '%{http_code}' --max-time 5 http://127.0.0.1:8080/readyz; }
+  store_token() {
+    local token
+    token="$("${KUBECTL[@]}" -n "${AGENTS_NS}" create token "$1" --duration=1h)"
+    "${KUBECTL[@]}" -n "${GATEWAY_NS}" create secret generic "${SECRET_NAME}" \
+      --from-literal=value="${token}" --dry-run=client -o yaml |
+      "${KUBECTL[@]}" apply -f - >/dev/null
+  }
+  # Prints the user name that the API server reports for the request.
+  apiserver_user() {
+    agent_exec sh -lc '. /clawpatrol/env; curl -sS --max-time 10 -X POST -H "Content-Type: application/json" \
+      --data "{\"apiVersion\":\"authentication.k8s.io/v1\",\"kind\":\"SelfSubjectReview\"}" \
+      https://kubernetes.default.svc.cluster.local/apis/authentication.k8s.io/v1/selfsubjectreviews' 2>/dev/null |
+      sed -n 's/.*"username": *"\([^"]*\)".*/\1/p' | head -1
+  }
+  apiserver_user_is() { [[ "$(apiserver_user)" == "system:serviceaccount:${AGENTS_NS}:$1" ]]; }
+  apiserver_user_not_probe() {
+    local out
+    out="$(apiserver_user)"
+    [[ "${out}" != *secret-probe-* ]]
+  }
+
+  log "checking Kubernetes Secret credentials: the gateway stays not ready without the Role"
+  store_token secret-probe-a
+  "${KUBECTL[@]}" -n "${GATEWAY_NS}" create configmap clawpatrol-config \
+    --from-file=gateway.hcl="${OVERLAY}/gateway.hcl" \
+    --from-file=secrets.hcl="${SECRETS_DIR}/secrets.hcl" \
+    --dry-run=client -o yaml | "${KUBECTL[@]}" replace -f - >/dev/null
+  # Readiness waits only for the first scan, so start a new gateway process.
+  OLD_GATEWAY_UID="$("${KUBECTL[@]}" -n "${GATEWAY_NS}" get pod "${GATEWAY_POD}" -o jsonpath='{.metadata.uid}')"
+  "${KUBECTL[@]}" -n "${GATEWAY_NS}" delete pod "${GATEWAY_POD}" --wait=true >/dev/null
+  new_gateway_started() {
+    local uid
+    uid="$("${KUBECTL[@]}" -n "${GATEWAY_NS}" get pod "${GATEWAY_POD}" -o jsonpath='{.metadata.uid}' 2>/dev/null)"
+    [[ -n "${uid}" && "${uid}" != "${OLD_GATEWAY_UID}" ]] &&
+      [[ "$("${KUBECTL[@]}" -n "${GATEWAY_NS}" get pod "${GATEWAY_POD}" \
+        -o jsonpath='{.status.containerStatuses[0].started}' 2>/dev/null)" == "true" ]]
+  }
+  wait_until "new gateway container started" 120 new_gateway_started ||
+    fail "the gateway did not start after the config change"
+  wait_until "gateway logged the 403 for ${GATEWAY_NS}/${SECRET_NAME}" 60 \
+    gateway_log_has "k8s secret ${GATEWAY_NS}/${SECRET_NAME}: get secret: forbidden (403)" ||
+    fail "the gateway did not log a 403 for the Secret; log tail: $(gateway_log | tail -20)"
+  [[ "$(readyz_code)" == "503" ]] || fail "/readyz returned $(readyz_code) without the Role, want 503"
+  gateway_exec curl -sS --max-time 5 http://127.0.0.1:8080/readyz | grep -q 'waiting for' ||
+    fail "/readyz body does not say what it waits for"
+  # The probe runs every 5s; give it two periods to report.
+  sleep 12
+  ! gateway_ready || fail "the gateway pod is Ready without the Role"
+  log "gateway is not ready and /readyz returns 503 without the Role"
+
+  log "applying the Role; the gateway becomes ready"
+  "${KUBECTL[@]}" apply -f "${SECRETS_DIR}/role.yaml" >/dev/null
+  "${KUBECTL[@]}" -n "${GATEWAY_NS}" wait --for=condition=Ready "pod/${GATEWAY_POD}" --timeout=90s >/dev/null ||
+    fail "the gateway did not become ready after the Role was applied; log tail: $(gateway_log | tail -20)"
+  [[ "$(readyz_code)" == "200" ]] || fail "/readyz returned $(readyz_code) after the Role, want 200"
+  gateway_log_has "k8s secrets: first scan complete (1 secrets)" ||
+    fail "the gateway did not log the first scan"
+  gateway_log_has "k8s secret ${GATEWAY_NS}/${SECRET_NAME}: resource version" ||
+    fail "the gateway did not log the Secret it read"
+
+  wait_until "tunnel works after the gateway restart" 180 \
+    agent_exec sh -lc "test \"\$(curl -sS --max-time 10 'http://${HTTP_CLUSTER_IP}:8081/')\" = 'ok'" ||
+    fail "the tunnel did not recover after the gateway restart"
+  wait_until "gateway injects the secret-probe-a token from the Secret" 60 apiserver_user_is secret-probe-a ||
+    fail "the API server did not see the secret-probe-a token (user: '$(apiserver_user)')"
+
+  log "changing the Secret; the gateway uses the new value without a restart"
+  RESTARTS_BEFORE="$("${KUBECTL[@]}" -n "${GATEWAY_NS}" get pod "${GATEWAY_POD}" -o jsonpath='{.status.containerStatuses[0].restartCount}')"
+  store_token secret-probe-b
+  # refresh_interval is 2s; allow for the agent request and the poll period.
+  wait_until "gateway injects the secret-probe-b token after the change" 15 apiserver_user_is secret-probe-b ||
+    fail "the gateway did not use the changed Secret within 15s (user: '$(apiserver_user)')"
+  [[ "$("${KUBECTL[@]}" -n "${GATEWAY_NS}" get pod "${GATEWAY_POD}" -o jsonpath='{.status.containerStatuses[0].restartCount}')" == "${RESTARTS_BEFORE}" ]] ||
+    fail "the gateway container restarted during the Secret change"
+
+  log "deleting the Secret; the credential has no value and the gateway does not inject"
+  "${KUBECTL[@]}" -n "${GATEWAY_NS}" delete secret "${SECRET_NAME}" >/dev/null
+  wait_until "gateway logged that the Secret is gone" 15 \
+    gateway_log_has "k8s secret ${GATEWAY_NS}/${SECRET_NAME}: not found; credentials ${SECRET_CRED} have no secret" ||
+    fail "the gateway did not log the deleted Secret"
+  apiserver_user_not_probe || fail "the gateway still injected a token after the Secret was deleted"
+  gateway_log_has "secret ${SECRET_CRED}: not configured (Kubernetes Secret ${GATEWAY_NS}/${SECRET_NAME}" ||
+    fail "the gateway did not log the request-time not configured line"
+  gateway_ready || fail "the gateway is not ready after the Secret was deleted"
+  log "Kubernetes Secret credentials: 403 blocks readiness, injection, refresh, and deletion work"
+
+  # The gateway restarted; refresh the peer for the deregistration check.
+  wait_until "enrolled peer row is present after the gateway restart" 60 enrolled_present ||
+    fail "no enrolled peer row after the gateway restart"
+  PEER_IP="$(sqlite_query "SELECT ip FROM wg_peers WHERE enrolled = 1 AND display_name = '${AGENTS_NS}/${E2E_POD}' LIMIT 1;")"
 fi
 
 log "deleting e2e pod and checking graceful deregistration"

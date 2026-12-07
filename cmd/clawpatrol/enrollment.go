@@ -375,6 +375,12 @@ func (g *Gateway) k8sRegistrationVerifier() (k8sRegistrationVerifier, error) {
 	if g.k8sVerifier != nil {
 		return g.k8sVerifier, nil
 	}
+	return g.sharedK8sClient()
+}
+
+// sharedK8sClient returns the gateway's in-cluster client. Enrollment and
+// the Kubernetes secret source share it. A failed build is not cached.
+func (g *Gateway) sharedK8sClient() (*inClusterK8sClient, error) {
 	g.k8sClientMu.Lock()
 	defer g.k8sClientMu.Unlock()
 	if g.k8sClient == nil {

@@ -2,9 +2,19 @@
 # isolated *-e2e namespaces with a short peer TTL so the e2e exercises
 # enrollment + liveness reaping quickly. The overlay mounts this in place
 # of the base config via a configMapGenerator with `behavior: replace`.
+# The gateway loads the config directory, so the profile lives in
+# profile.hcl, which the Kubernetes Secret checks replace with
+# secrets/secrets.hcl.
 gateway {
   dashboard_listen = "0.0.0.0:8080"
   state_dir        = "/opt/clawpatrol"
+
+  # Short so the Kubernetes Secret checks see a changed Secret quickly.
+  secrets {
+    kubernetes {
+      refresh_interval = "2s"
+    }
+  }
 
   wireguard {
     subnet_cidr = "10.55.0.0/24"
@@ -36,8 +46,4 @@ enrollment "kubernetes_token_review" "agents" {
 # by default. These are kind's default Service and Pod CIDRs.
 defaults {
   relay_allow_cidrs = ["10.96.0.0/12", "10.244.0.0/16"]
-}
-
-profile "default" {
-  credentials = []
 }

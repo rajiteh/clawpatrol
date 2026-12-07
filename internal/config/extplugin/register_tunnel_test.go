@@ -39,3 +39,28 @@ func TestTunnelReservedAttrRejected(t *testing.T) {
 		})
 	}
 }
+
+// TestCredentialSecretAttrRejected verifies a plugin credential manifest
+// cannot declare `secret`, which the framework owns as a block on every
+// credential.
+func TestCredentialSecretAttrRejected(t *testing.T) {
+	client, cleanup := newCredentialPluginTestClient(t, &credentialPluginTestServer{
+		typeName: "unused", seen: make(chan *pb.InjectHTTPRequest, 1),
+	})
+	defer cleanup()
+
+	typeName := fmt.Sprintf("extplugin_test_cred_%d", time.Now().UnixNano())
+	diags := RegisterManifest(client, &pb.ManifestResponse{
+		Name: "extcredtest",
+		Credentials: []*pb.CredentialDecl{{
+			TypeName: typeName,
+			Schema:   &pb.Schema{Fields: []*pb.SchemaField{{Name: "secret", TypeString: "string"}}},
+		}},
+	})
+	if !diags.HasErrors() {
+		t.Fatalf("expected error for credential declaring reserved attr %q", "secret")
+	}
+	if got := diags.Error(); !strings.Contains(got, "reserved attribute") || !strings.Contains(got, "secret") {
+		t.Fatalf("unexpected diagnostics: %v", got)
+	}
+}
