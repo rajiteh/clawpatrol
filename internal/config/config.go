@@ -245,6 +245,45 @@ type GatewaySettings struct {
 	// Tailscale control plane (OAuth key minting, exit-node routing).
 	// Both transports may be enabled simultaneously.
 	Tailscale *TailscaleBlock `hcl:"tailscale,block"`
+
+	// OIDC, if present, replaces the dashboard root password with an
+	// OpenID Connect login. Requires public_url.
+	OIDC *OIDCBlock `hcl:"oidc,block"`
+}
+
+// OIDCBlock is the body of the `oidc { ... }` sub-block inside
+// `gateway { ... }`. Presence of the block turns off the dashboard
+// root password: `/__login` offers only the IdP login, and password
+// sessions are refused. Peer API tokens and the tailnet operators
+// allowlist are not affected.
+type OIDCBlock struct {
+	// Issuer is the IdP issuer URL. The gateway fetches
+	// `<issuer>/.well-known/openid-configuration` on first login.
+	Issuer string `hcl:"issuer"`
+
+	// ClientID is the client registered at the IdP. The redirect URI
+	// to register is `<public_url>/__oidc/callback`.
+	ClientID string `hcl:"client_id"`
+
+	// ClientSecret is optional. Empty (and `$CLAWPATROL_OIDC_CLIENT_SECRET`
+	// unset) makes the gateway a public client that relies on PKCE
+	// alone. PKCE (S256) is sent in both modes.
+	ClientSecret string `hcl:"client_secret,optional"`
+
+	// Scopes requested at the IdP. Default `["openid", "email",
+	// "profile"]`. `openid` is added if missing. Add the scope your IdP
+	// needs to include the groups claim (often `groups`).
+	Scopes []string `hcl:"scopes,optional"`
+
+	// GroupsClaim names the ID token claim that holds the user's
+	// groups. Default `groups`. The claim may be a string array or a
+	// single string.
+	GroupsClaim string `hcl:"groups_claim,optional"`
+
+	// AllowedGroups lists the groups permitted to use the dashboard.
+	// A login passes when the groups claim contains any entry.
+	// Required: an empty list would let any IdP user in.
+	AllowedGroups []string `hcl:"allowed_groups"`
 }
 
 // GenAITelemetryBlock is the body of the `genai_telemetry { ... }`
@@ -517,6 +556,10 @@ func (g *Gateway) Operators() []string {
 	}
 	return g.Settings.Tailscale.Operators
 }
+
+// OIDC returns the `oidc {}` block, or nil when the dashboard uses
+// the root password.
+func (g *Gateway) OIDC() *OIDCBlock { return g.settings().OIDC }
 
 // DashboardSessionTTL returns the raw TTL string. Empty → default.
 func (g *Gateway) DashboardSessionTTL() string { return g.settings().DashboardSessionTTL }
@@ -1195,6 +1238,8 @@ func validateOperational(gw *Gateway) hcl.Diagnostics {
 			}
 		}
 	}
+
+	diags = append(diags, validateOIDC(gw)...)
 
 	if gw.Settings.DashboardSessionTTL != "" {
 		if _, err := DashboardSessionTTLFromString(gw.Settings.DashboardSessionTTL); err != nil {

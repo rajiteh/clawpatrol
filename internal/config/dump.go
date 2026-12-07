@@ -72,6 +72,27 @@ func dumpSettings(s *GatewaySettings) map[string]any {
 	if s.Tailscale != nil {
 		out["tailscale"] = dumpTailscale(s.Tailscale)
 	}
+	if s.OIDC != nil {
+		out["oidc"] = dumpOIDC(s.OIDC)
+	}
+	return out
+}
+
+func dumpOIDC(o *OIDCBlock) map[string]any {
+	out := map[string]any{
+		"issuer":         o.Issuer,
+		"client_id":      o.ClientID,
+		"allowed_groups": o.AllowedGroups,
+	}
+	if o.ClientSecret != "" {
+		out["client_secret"] = o.ClientSecret
+	}
+	if len(o.Scopes) > 0 {
+		out["scopes"] = o.Scopes
+	}
+	if o.GroupsClaim != "" {
+		out["groups_claim"] = o.GroupsClaim
+	}
 	return out
 }
 

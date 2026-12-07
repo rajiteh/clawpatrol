@@ -54,6 +54,7 @@ The gateway block carries operational settings — listen addresses, the WireGua
 | `genai_telemetry` | `block` | no | GenAITelemetry, if present, enables export of OpenTelemetry GenAI semantic-convention spans (gen_ai.*) for intercepted LLM requests. Requires the OTLP exporter to be configured (OTEL_EXPORTER_OTLP_ENDPOINT); without it there is nothing to export to. The block is opt-in: when absent, no gen_ai.* spans are emitted and there is no added per-request overhead. |
 | `wireguard` | `block` | no | WireGuard, if present, enables the embedded userspace WireGuard server. Required block when running WG-mode deployments. |
 | `tailscale` | `block` | no | Tailscale, if present, enables the embedded tsnet node and the Tailscale control plane (OAuth key minting, exit-node routing). Both transports may be enabled simultaneously. |
+| `oidc` | `block` | no | OIDC, if present, replaces the dashboard root password with an OpenID Connect login. Requires public_url. |
 
 **Nested block `limits {}`:**
 
@@ -117,6 +118,23 @@ inside `gateway { ... }`. Presence of the block enables tsnet.
 | `funnel` | `bool` | no | Enables Tailscale Funnel on :443 so the join bootstrap and credential webhook paths are internet-reachable via the tsnet cert domain. Requires HTTPS enabled for the tailnet; if public_url is unset the gateway derives it from the tsnet cert domain at startup. |
 | `oauth_client_id` | `string` | no | The OAuth client id used to mint per-device tailnet auth keys at approval time. |
 | `oauth_client_secret` | `string` | no | The OAuth client secret paired with OAuthClientID. |
+
+**Nested block `oidc {}`:**
+
+The body of the `oidc { ... }` sub-block inside
+`gateway { ... }`. Presence of the block turns off the dashboard
+root password: `/__login` offers only the IdP login, and password
+sessions are refused. Peer API tokens and the tailnet operators
+allowlist are not affected.
+
+| Attribute | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `issuer` | `string` | yes | The IdP issuer URL. The gateway fetches `<issuer>/.well-known/openid-configuration` on first login. |
+| `client_id` | `string` | yes | The client registered at the IdP. The redirect URI to register is `<public_url>/__oidc/callback`. |
+| `client_secret` | `string` | no | Optional. Empty (and `$CLAWPATROL_OIDC_CLIENT_SECRET` unset) makes the gateway a public client that relies on PKCE alone. PKCE (S256) is sent in both modes. |
+| `scopes` | `[]string` | no | Requested at the IdP. Default `["openid", "email", "profile"]`. `openid` is added if missing. Add the scope your IdP needs to include the groups claim (often `groups`). |
+| `groups_claim` | `string` | no | Names the ID token claim that holds the user's groups. Default `groups`. The claim may be a string array or a single string. |
+| `allowed_groups` | `[]string` | yes | Lists the groups permitted to use the dashboard. A login passes when the groups claim contains any entry. Required: an empty list would let any IdP user in. |
 
 ## `profile "<name>" { ... }`
 
