@@ -133,6 +133,10 @@ func principalFromContext(ctx context.Context) (principal, bool) {
 	return p, true
 }
 
+func (w *webMux) dashboardPasswordPrincipal() principal {
+	return principal{Kind: principalDashboardPassword, Owner: dashboardRootUsername}
+}
+
 func routeAuthIndex(routes []webRoute) map[string]authRequirement {
 	out := make(map[string]authRequirement, len(routes))
 	for _, route := range routes {
@@ -389,7 +393,7 @@ func (w *webMux) dashboardAuthGate(next http.Handler) http.Handler {
 		// the dashboard_sessions table. Hit → inject the session's
 		// principal so tailnetGate downstream short-circuits.
 		if username := w.lookupSessionFromRequest(r); username != "" {
-			if p, ok := sessionPrincipal(username, oidcOn); ok {
+			if p, ok := w.sessionPrincipal(username, oidcOn); ok {
 				next.ServeHTTP(rw, r.WithContext(contextWithPrincipal(r.Context(), p)))
 				return
 			}
