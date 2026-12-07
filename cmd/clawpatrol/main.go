@@ -378,6 +378,12 @@ type gatewayDialer interface {
 }
 
 type Gateway struct {
+	// oidcLogins holds pending dashboard OIDC logins and oidcProviders
+	// the discovered IdP. On the Gateway, not the webMux, because each
+	// listener has its own mux and a callback can land on any of them.
+	oidcLogins    oidcLoginStore
+	oidcProviders oidcProviderCache
+
 	// credSaveLocks serialises /api/credentials/set and /clear per
 	// credential id (value: *sync.Mutex). The save handler snapshots
 	// the stored slots, probes the provider and records the outcome;
@@ -417,16 +423,37 @@ type Gateway struct {
 	blobs runtime.BlobStore
 	// pluginMgr supervises the external plugin subprocesses; the
 	// dashboard reads it for the Plugins page.
-	pluginMgr *extplugin.Manager
-	oauth     *OAuthRegistry
-	agents    *AgentRegistry
-	hitl      *HITLRegistry
-	onboard   *onboardRegistry
+	pluginMgr    *extplugin.Manager
+	oauth        *OAuthRegistry
+	agents       *AgentRegistry
+	hitl         *HITLRegistry
+	onboard      *onboardRegistry
+	enrollmentMu sync.Mutex
+	// enrollLive tracks per-peer WireGuard rx_bytes progress for the
+	// enrollment liveness reaper. Guarded by enrollmentMu.
+	enrollLive map[string]enrollmentLiveness
+	// peerStats overrides globalWG.PeerStats for the reaper. Tests only.
+	peerStats func() map[string]wgDevPeerStat
+	// k8sVerifier lets tests inject a fake Kubernetes verifier. In
+	// production it stays nil and k8sRegistrationVerifier builds k8sClient
+	// once, guarded by k8sClientMu.
+	k8sVerifier k8sRegistrationVerifier
+	k8sClientMu sync.Mutex
+	k8sClient   *inClusterK8sClient
+	// enrollRegisterSem bounds concurrent enrollment registrations across
+	// every listener. Created once by acquireRegisterSlot.
+	enrollRegisterOnce sync.Once
+	enrollRegisterSem  chan struct{}
 	// secrets hands credential plugins the secret bytes they inject
 	// at request time. gatewaySecretStore stacks the credential_secrets
 	// table (dashboard slots), OAuthRegistry (refreshed access tokens),
-	// and CLAWPATROL_SECRET_<NAME> env vars in that priority.
+	// and CLAWPATROL_SECRET_<NAME> env vars in that priority. A credential
+	// with a `secret "kubernetes"` block reads only k8sSecrets.
 	secrets runtime.SecretStore
+	// k8sSecrets holds the Kubernetes Secrets that credential `secret`
+	// blocks reference. Always set; it does nothing when no credential
+	// has such a block.
+	k8sSecrets *k8sSecretSource
 	// connIdx maps WG-forwarder dstIPs back to the endpoint that
 	// claims them — populated by every endpoint plugin whose body
 	// implements runtime.ConnRouter (postgres today, future binary
@@ -999,7 +1026,15 @@ func (g *Gateway) reloadConfigFromFileLocked(path string) error {
 	if err != nil {
 		return err
 	}
+	if err := checkK8sSecretsEnv(policy); err != nil {
+		return err
+	}
+	if g.k8sSecrets != nil {
+		g.k8sSecrets.SetPolicy(policy, next.KubernetesSecretsRefresh())
+		warnShadowedCredentialSecrets(g.db, g.k8sSecrets, policy)
+	}
 	g.policy.Store(policy)
+	applyNetPolicy(policy)
 	registerOAuthCredentials(g.oauth, policy)
 	g.connIdx.Store(runtime.BuildConnIndex(policy))
 	if g.tunnels != nil {
@@ -1014,6 +1049,9 @@ func (g *Gateway) reloadConfigFromFileLocked(path string) error {
 	// Tailscale process / log_path changes are still restart-only.
 	if prev := g.cfg.Load(); prev != nil && prev.LogPath() != next.LogPath() {
 		log.Printf("config reload: log_path changed to %q; takes effect on restart", next.LogPath())
+	}
+	if prev := g.cfg.Load(); prev != nil && prev.Join().WGMTU != next.Join().WGMTU {
+		log.Printf("config reload: wireguard.mtu changed to %d; takes effect on restart", next.Join().WGMTU)
 	}
 	g.cfg.Store(next)
 	log.Printf("config reloaded: %d endpoints across %d profile(s)",
@@ -1068,6 +1106,10 @@ func (t logTee) Write(p []byte) (int, error) {
 // The root password lives in clawpatrol.db, not in gateway.hcl —
 // so we resolve its presence by querying the DB.
 func logDashboardAuthState(db *sql.DB, cfg *config.Gateway) {
+	if o := cfg.OIDC(); o != nil {
+		log.Printf("dashboard auth: enabled (%s)", oidcAuthSummary(o))
+		return
+	}
 	_, rootSet, err := lookupDashboardUser(db, dashboardRootUsername)
 	if err != nil {
 		log.Printf("dashboard auth: UNKNOWN — lookup failed: %v", err)
@@ -2087,7 +2129,7 @@ func (g *Gateway) handle(raw net.Conn, dstIP string, dstPort uint16) {
 			g.mitmHTTPSWithCertHost(c, host, host, ep)
 			return
 		default:
-			g.splice(c, host)
+			g.splice(c, host, true)
 			return
 		}
 	}
@@ -2124,7 +2166,7 @@ func (g *Gateway) handle(raw net.Conn, dstIP string, dstPort uint16) {
 	// either an unknown family or a family without an HTTPS
 	// transport — splice through.
 	log.Printf("endpoint %s family %q: no https-mitm transport; passthrough", ep.Name, ep.Family)
-	g.splice(c, host)
+	g.splice(c, host, false)
 }
 
 func (g *Gateway) shouldHandleHTTPSMITM(c net.Conn, dstIP string, dstPort uint16) bool {
@@ -2252,6 +2294,7 @@ func (g *Gateway) handlePostgresConn(c net.Conn, dstIP string) {
 	if eventHost == "" {
 		eventHost = dstIP
 	}
+	principalID, principalDisplayName := g.approvalPrincipal(agentPip)
 	ch := &runtime.ConnHandle{
 		Conn:     c,
 		Endpoint: ep,
@@ -2288,8 +2331,13 @@ func (g *Gateway) handlePostgresConn(c net.Conn, dstIP string) {
 			})
 		},
 		Approve: func(req runtime.ApproveCallRequest) runtime.ApproveVerdict {
-			return g.runApproveChain(context.Background(), req.Stages, runApproveCtx{
+			approveCtx := req.Context
+			if approveCtx == nil {
+				approveCtx = context.Background()
+			}
+			return g.runApproveChain(approveCtx, req.Stages, runApproveCtx{
 				AgentIP: agentPip, Host: eventHost, Method: req.Verb, Path: req.Summary,
+				PrincipalID: principalID, PrincipalDisplayName: principalDisplayName,
 				Reason:   ifNotEmpty(req.Rule, func(r *config.CompiledRule) string { return r.Outcome.Reason }),
 				Endpoint: ep, Rule: req.Rule, Profile: profile,
 			})
@@ -2404,6 +2452,7 @@ func (g *Gateway) dispatchConnEndpoint(c net.Conn, dstIP string, dstPort uint16,
 	if eventHost == "" {
 		eventHost = dstIP
 	}
+	principalID, principalDisplayName := g.approvalPrincipal(agentPip)
 	ch := &runtime.ConnHandle{
 		Conn:         c,
 		Endpoint:     ep,
@@ -2458,8 +2507,13 @@ func (g *Gateway) dispatchConnEndpoint(c net.Conn, dstIP string, dstPort uint16,
 			})
 		},
 		Approve: func(req runtime.ApproveCallRequest) runtime.ApproveVerdict {
-			return g.runApproveChain(context.Background(), req.Stages, runApproveCtx{
+			approveCtx := req.Context
+			if approveCtx == nil {
+				approveCtx = context.Background()
+			}
+			return g.runApproveChain(approveCtx, req.Stages, runApproveCtx{
 				AgentIP: agentPip, Host: eventHost, Method: req.Verb, Path: req.Summary,
+				PrincipalID: principalID, PrincipalDisplayName: principalDisplayName,
 				Reason:   ifNotEmpty(req.Rule, func(r *config.CompiledRule) string { return r.Outcome.Reason }),
 				Endpoint: ep, Rule: req.Rule, Profile: profile,
 			})
@@ -2538,9 +2592,30 @@ func profileHasEndpoint(policy *config.CompiledPolicy, profile, endpoint string)
 // the gateway as an ordinary TLS connection to any address on :443, so
 // without the classification the SNI is a way to ask the gateway to
 // dial a name only it can resolve.
-func (g *Gateway) splice(c net.Conn, host string) {
+//
+// With applyNet, the `net` rules also run on each resolved address,
+// with the SNI as the flow's only name (unknown_host = "passthrough").
+func (g *Gateway) splice(c net.Conn, host string, applyNet bool) {
 	start := time.Now()
-	up, err := g.dialRelayHost(context.Background(), host, 443)
+	pip := peerIP(c)
+	var nv netVerdict
+	var check func(netip.Addr) error
+	if applyNet {
+		// Every address must be allowed. The event keeps the verdict of
+		// the first address, or of the one refused.
+		checked := false
+		check = func(ip netip.Addr) error {
+			v := g.netFlowDecision(pip, config.NetProtoTCP, ip, 443, host)
+			if !checked || !v.allow {
+				nv, checked = v, true
+			}
+			if !v.allow {
+				return &netFlowRefusal{reason: v.reason}
+			}
+			return nil
+		}
+	}
+	up, err := g.dialRelayHostFor(context.Background(), host, 443, check)
 	if err != nil {
 		log.Printf("dial %s: %v", host, err)
 		// A refused destination is a decision; anything else is the
@@ -2550,13 +2625,22 @@ func (g *Gateway) splice(c net.Conn, host string) {
 		if errors.As(err, &refusal) {
 			action = "deny"
 		}
-		g.emit(Event{Mode: "splice", Host: host, AgentIP: g.onboard.AgentIPFor(peerIP(c)), Action: action, Reason: err.Error(), Ms: time.Since(start).Milliseconds()})
+		ev := Event{Mode: "splice", Host: host, AgentIP: g.onboard.AgentIPFor(pip), Action: action, Reason: err.Error(), Ms: time.Since(start).Milliseconds()}
+		var netRefusal *netFlowRefusal
+		if errors.As(err, &netRefusal) {
+			nv.apply(&ev)
+		} else {
+			nv.label(&ev)
+		}
+		g.emit(ev)
 		return
 	}
 	defer func() { _ = up.Close() }()
-	agentAddr := g.onboard.AgentIPFor(peerIP(c)) // capture BEFORE pipe — RemoteAddr() goes nil once netstack closes the conn
+	agentAddr := g.onboard.AgentIPFor(pip) // capture BEFORE pipe — RemoteAddr() goes nil once netstack closes the conn
 	in, out := pipeProgress(c, up, g.streamTracker(agentAddr, host))
-	g.emit(Event{Mode: "splice", Host: host, AgentIP: agentAddr, Action: "allow", In: in, Out: out, Ms: time.Since(start).Milliseconds()})
+	ev := Event{Mode: "splice", Host: host, AgentIP: agentAddr, Action: "allow", In: in, Out: out, Ms: time.Since(start).Milliseconds()}
+	nv.apply(&ev)
+	g.emit(ev)
 }
 
 // serveTSNetDirect handles a direct (non-PROXY) TLS connection in tsnet mode.
@@ -2983,6 +3067,7 @@ func (g *Gateway) mitmHTTPSWithCertHost(c net.Conn, host, certHost string, ep *c
 		var asyncOp HITLOperation
 		var asyncSyncWait time.Duration
 		if cr != nil && len(cr.Outcome.Approve) > 0 && !hitlRetryBypassedApproval {
+			principalID, principalDisplayName := g.approvalPrincipal(agentAddr)
 			if approverID, asyncApprover, ok := g.asyncHumanApproverFor(cr.Outcome.Approve); ok {
 				start, started, err := g.maybeStartAsyncHITLOperation(req.Context(), hitlAsyncOperationInput{
 					ProfileID:   profile,
@@ -3006,6 +3091,7 @@ func (g *Gateway) mitmHTTPSWithCertHost(c net.Conn, host, certHost string, ep *c
 			}
 			v := g.runApproveChain(req.Context(), cr.Outcome.Approve, runApproveCtx{
 				AgentIP: agentAddr, Host: host, Method: req.Method, Path: req.URL.RequestURI(),
+				PrincipalID: principalID, PrincipalDisplayName: principalDisplayName,
 				UA: req.Header.Get("User-Agent"), BodySample: string(matchBody), Reason: cr.Outcome.Reason,
 				ThreadTS:      req.Header.Get("X-HITL-Thread-TS"),
 				NotifyChannel: req.Header.Get("X-HITL-Channel"),
@@ -3196,7 +3282,7 @@ func (g *Gateway) mitmHTTPSWithCertHost(c net.Conn, host, certHost string, ep *c
 				if err != nil {
 					log.Printf("secret %s: %v — forwarding without injection", cc.Credential.Symbol.Name, err)
 				} else if len(sec.Bytes) == 0 && len(sec.Extras) == 0 {
-					log.Printf("secret %s: not configured (set CLAWPATROL_SECRET_%s)", cc.Credential.Symbol.Name, secretEnvName(cc.Credential.Symbol.Name))
+					logSecretNotConfigured(g.k8sSecrets, cc.Credential.Symbol.Name)
 				} else {
 					// SignHTTPRequest takes precedence over InjectHTTP:
 					// signing schemes (SigV4) read the endpoint to
@@ -3471,6 +3557,8 @@ func secretEnvName(credName string) string {
 // HITL prompt fields + the matching rule + the device's profile.
 type runApproveCtx struct {
 	AgentIP                   string
+	PrincipalID               string
+	PrincipalDisplayName      string
 	Host                      string
 	Method                    string
 	Path                      string
@@ -3535,6 +3623,8 @@ func (g *Gateway) runApproveChain(ctx context.Context, stages []config.ApproveSt
 			Request:                   c.Request,
 			ApproverName:              st.Name,
 			AgentIP:                   c.AgentIP,
+			PrincipalID:               c.PrincipalID,
+			PrincipalDisplayName:      c.PrincipalDisplayName,
 			Profile:                   c.Profile,
 			Method:                    c.Method,
 			Host:                      c.Host,
@@ -3610,6 +3700,14 @@ func resolveUndecidedVerdict(policy *config.CompiledPolicy, name, approverType s
 	return v
 }
 
+func (g *Gateway) approvalPrincipal(agentIP string) (id, displayName string) {
+	id = hitlPeerPrincipalID(agentIP)
+	if g.onboard != nil {
+		displayName = g.onboard.HostnameForIP(agentIP)
+	}
+	return id, displayName
+}
+
 // ifNotEmpty returns f(v) when v != nil, else "".
 func ifNotEmpty(r *config.CompiledRule, f func(*config.CompiledRule) string) string {
 	if r == nil {
@@ -3633,6 +3731,10 @@ func main() {
 		runJoin(os.Args[2:])
 	case "run":
 		runRun(os.Args[2:])
+	case "bridge":
+		// Foreground data plane: self-enroll through an authorizer, bring up
+		// and host a userspace WireGuard tunnel, route the netns, stay up.
+		runBridge(os.Args[2:])
 	case "daemon-internal":
 		// internal: re-exec'd by `clawpatrol run` (Linux only) to host
 		// the per-user tsnet daemon. Hidden from usage(); name carries
@@ -3689,11 +3791,11 @@ func peerIP(c net.Conn) string {
 	return canonicalPeerIP(host)
 }
 
-// canonicalPeerIP collapses a wg-side v6 source (fd77::<n>) into its
-// v4 equivalent (<wg-subnet-prefix>.<n>) so the agent registry,
-// onboard registry, and dashboard track one device per peer
-// regardless of which IP family the inbound flow used. Non-wg
-// addresses pass through unchanged.
+// canonicalPeerIP collapses a wg-side v6 source (fd77::<host-bits>) into
+// its v4 equivalent in the wg subnet so the agent registry, onboard
+// registry, and dashboard track one device per peer regardless of which
+// IP family the inbound flow used. Non-wg addresses pass through
+// unchanged.
 func canonicalPeerIP(ip string) string {
 	if !strings.Contains(ip, ":") {
 		return ip
@@ -3702,27 +3804,22 @@ func canonicalPeerIP(ip string) string {
 	if err != nil || !a.Is6() {
 		return ip
 	}
-	b := a.As16()
-	if b[0] != 0xfd || b[1] != 0x77 {
-		return ip
+	// Use the configured wg subnet to reconstruct the v4. Fall back to the
+	// example config's subnet when nothing's loaded yet (early-boot).
+	prefix := defaultWGPrefix
+	if globalWG != nil && globalWG.prefix.IsValid() {
+		prefix = globalWG.prefix
 	}
-	last := b[15]
-	// Use the configured wg subnet prefix to reconstruct the v4. Fall
-	// back to 10.55.0.0/24 — same default the example config uses —
-	// when nothing's loaded yet (early-boot).
-	prefixV4 := defaultWGV4Prefix
-	if globalWG != nil && globalWG.serverIP.Is4() {
-		s := globalWG.serverIP.As4()
-		prefixV4 = [3]byte{s[0], s[1], s[2]}
+	if v4, ok := wgV4FromV6(prefix, a); ok {
+		return v4.String()
 	}
-	v4 := netip.AddrFrom4([4]byte{prefixV4[0], prefixV4[1], prefixV4[2], last})
-	return v4.String()
+	return ip
 }
 
-// defaultWGV4Prefix matches the example config's wg_subnet_cidr
+// defaultWGPrefix matches the example config's wg_subnet_cidr
 // (10.55.0.0/24). Lets canonicalPeerIP work before the WGServer is
 // up.
-var defaultWGV4Prefix = [3]byte{10, 55, 0}
+var defaultWGPrefix = netip.MustParsePrefix("10.55.0.0/24")
 
 func printVersion() {
 	v := buildVersion
@@ -3745,6 +3842,9 @@ usage:
                                          with no public URL (creds discarded
                                          once join completes)
   clawpatrol run -- <cmd> [args...]      route one process tree through gateway
+  clawpatrol bridge --authorizer <type>/<name> [flags]
+                                         resident sidecar: self-enroll, host the
+                                         WireGuard tunnel, route the netns
   clawpatrol status                      report install + tunnel state
   clawpatrol uninstall                   remove local join state and tunnel config
   clawpatrol env                         print shell exports for sourcing
@@ -3917,12 +4017,21 @@ func runGateway(args []string) {
 	} else {
 		log.Printf("config: read-only (the dashboard cannot edit gateway.hcl)")
 	}
-	g.secrets = newGatewaySecretStore(db, oauthReg)
+	if err := checkK8sSecretsEnv(policy); err != nil {
+		log.Fatalf("secrets: %v", err)
+	}
+	g.k8sSecrets = newK8sSecretSource(func() (k8sSecretGetter, error) { return g.sharedK8sClient() })
+	g.k8sSecrets.onChange = g.verifyK8sCredential
+	g.k8sSecrets.SetPolicy(policy, cfg.KubernetesSecretsRefresh())
+	g.secrets = newGatewaySecretStore(db, oauthReg, g.k8sSecrets)
+	warnShadowedCredentialSecrets(db, g.k8sSecrets, policy)
+	go g.k8sSecrets.Run(context.Background())
 	g.hitl.asyncGrantResolver = g.resolveAsyncHITLGrant
 	g.hitl.pendingMessageUpdater = g.updatePendingHITLMessage
 	g.tunnels = NewTunnelManager(g.secrets, stateDir)
 	registerOAuthCredentials(oauthReg, policy)
 	g.policy.Store(policy)
+	applyNetPolicy(policy)
 	g.connIdx.Store(runtime.BuildConnIndex(policy))
 	g.tunnels.SetPolicy(context.Background(), policy)
 	// Sweep tunnel pods orphaned by a previous daemon lifetime (a
@@ -3941,6 +4050,10 @@ func runGateway(args []string) {
 	if err != nil {
 		log.Fatalf("dnsvip init: %v", err)
 	}
+	// Record types the gateway does not answer itself are relayed to
+	// the resolver the agent addressed, so that dial gets the same
+	// checks as every other relay.
+	dvip.SetRelayCheck(g.dnsRelayCheck)
 	g.dnsvip = dvip
 	if err := g.dnsvip.RebuildFromPolicy(policy); err != nil {
 		log.Fatalf("dnsvip build: %v", err)
@@ -4036,6 +4149,16 @@ func runGateway(args []string) {
 			log.Fatalf("wireguard: %v", err)
 		}
 		setWGServer(wg)
+		// Restore any persisted enrolled peers into the device + registry,
+		// then run the liveness reaper. Both are always-on once WireGuard is
+		// up: enrollment can be turned on by a later config reload, and any
+		// peers left behind must keep getting reaped after the feature is
+		// turned off. The reaper is a cheap no-op while there are none.
+		g.logEnrollmentReconcile(context.Background())
+		go g.startEnrollmentReaper(context.Background())
+		if cfg.IsEnrollmentEnabled() {
+			log.Printf("enrollment: enabled")
+		}
 		dashMux := newWebMux(g, cfg.Join(), cfg.PublicURL())
 		dashPort := portOf(dashListen)
 		tcpDispatch := func(c net.Conn, dstIP string, dstPort uint16) {
@@ -4085,6 +4208,14 @@ func runGateway(args []string) {
 					log.Printf("relay udp %s:%d: %v", dstIP, dstPort, err)
 					_ = c.Close()
 					return true
+				}
+				if ip, err := netip.ParseAddr(dstIP); err == nil {
+					pip := peerIP(c)
+					if v := g.netFlowDecision(pip, config.NetProtoUDP, ip, dstPort, ""); !v.allow {
+						g.emitUDPNetDeny(pip, netip.AddrPortFrom(ip.Unmap(), dstPort), v)
+						_ = c.Close()
+						return true
+					}
 				}
 			case udpDrop:
 				// Already refused by refuseUDPPort before an endpoint
@@ -4495,14 +4626,27 @@ func (g *Gateway) wgRelay(c net.Conn, dstIP string, dstPort int) {
 		}
 		return
 	}
+	dst, _ := netip.ParseAddr(dstIP)
+	nv := g.netFlowDecision(pip, config.NetProtoTCP, dst, uint16(dstPort), "")
+	if !nv.allow {
+		log.Printf("relay %s: %s", host, nv.reason)
+		if known {
+			ev := Event{Mode: "relay", AgentIP: agentPip, Agent: profile, Host: host, Ms: time.Since(start).Milliseconds()}
+			nv.apply(&ev)
+			g.sink.Emit(ev)
+		}
+		return
+	}
 	up, err := net.DialTimeout("tcp", net.JoinHostPort(dstIP, strconv.Itoa(dstPort)), relayDialTimeout)
 	if err != nil {
 		if known {
-			g.sink.Emit(Event{
+			ev := Event{
 				Mode: "relay", AgentIP: agentPip, Agent: profile,
-				Host: host, Action: "deny", Reason: err.Error(),
+				Host: host, Action: "error", Reason: err.Error(),
 				Ms: time.Since(start).Milliseconds(),
-			})
+			}
+			nv.label(&ev)
+			g.sink.Emit(ev)
 		}
 		return
 	}
@@ -4513,12 +4657,14 @@ func (g *Gateway) wgRelay(c net.Conn, dstIP string, dstPort int) {
 	}
 	rx, tx := pipeProgress(c, up, tracker)
 	if known {
-		g.sink.Emit(Event{
+		ev := Event{
 			Mode: "relay", AgentIP: agentPip, Agent: profile,
 			Host: host, Action: "allow",
 			In: rx, Out: tx,
 			Ms: time.Since(start).Milliseconds(),
-		})
+		}
+		nv.apply(&ev)
+		g.sink.Emit(ev)
 	}
 }
 

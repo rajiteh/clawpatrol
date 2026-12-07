@@ -173,6 +173,7 @@ function Verdict({ r }: { r: RuleSummary }) {
 function renderCondition(r: RuleSummary): string {
   const parts: string[] = [];
   if (r.credential) parts.push(`credential = ${r.credential}`);
+  if (r.destinations?.length) parts.push(r.destinations.join(", "));
   if (r.condition) parts.push(r.condition);
   if (parts.length === 0) return "matches every request";
   return parts.join(" · ");

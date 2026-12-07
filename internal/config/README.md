@@ -191,6 +191,7 @@ how-to-inject parameters.
 | `bearer_token` | `Authorization: Bearer <secret>` |
 | `cookie_token` | `Cookie: <cookie_name>=<secret>` |
 | `header_token` | `<header>: <prefix><secret>` |
+| `header_tokens` | `<header>: <secret>` (multiple headers, named slots) |
 | `mtls_credential` | client cert in upstream TLS handshake |
 | `postgres_credential` | postgres StartupMessage password swap |
 | `anthropic_manual_key` | `x-api-key: <secret>` |
@@ -276,6 +277,11 @@ for one of the placeholders and substitutes the matching credential's
 real secret. A bare-name entry in the same profile is the
 no-placeholder fallback for that (profile, endpoint) pair — at most
 one fallback per pair.
+
+`header_token` narrows placeholder detection to its configured
+header: the request header value must equal `prefix + placeholder`.
+Placeholders in other headers, or embedded inside a larger header
+value, do not select the credential.
 
 Placeholders live on the profile, not on the credential, because the
 disambiguation is only needed when a single identity actively wields

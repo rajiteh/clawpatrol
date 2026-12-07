@@ -2,7 +2,7 @@
 
 A clawpatrol gateway config mixes **operational** settings in the
 required top-level `gateway { ... }` block with **policy** blocks.
-Policy blocks (`approver`, `credential`, `tunnel`, `endpoint`, `rule`)
+Policy blocks (`approver`, `credential`, `tunnel`, `endpoint`, `enrollment`, `rule`)
 dispatch to a plugin chosen by the block's first label.
 
 ## How to read this page
@@ -19,18 +19,18 @@ Each block section lists the attributes the loader accepts, with:
 - **Required** — `yes` if the loader rejects the block when the
   attribute is missing.
 
-Plugin-dispatched kinds (`approver`, `credential`, `tunnel`, `endpoint`, `rule`)
+Plugin-dispatched kinds (`approver`, `credential`, `tunnel`, `endpoint`, `enrollment`, `rule`)
 list one subsection per registered type.
 
 ## Top-level blocks
 
-Operational settings live under the required top-level `gateway { ... }` block. The optional `defaults { ... }` block carries policy fallbacks. Labeled policy blocks (`profile`, `approver`, `credential`, `endpoint`, `rule`, `tunnel`) are documented in their own sections.
+Operational settings live under the required top-level `gateway { ... }` block. The optional `defaults { ... }` block carries policy fallbacks. Labeled policy blocks (`profile`, `approver`, `credential`, `endpoint`, `enrollment`, `rule`, `tunnel`) are documented in their own sections.
 
 | Attribute | Type | Required | Description |
 |-----------|------|----------|-------------|
 | `schema_version` | `int` | no | The config grammar this file targets. The gateway accepts a range of versions and rejects anything newer than it understands with an upgrade error. Omitting it loads as legacy grammar (version 0) with a deprecation warning. |
 | `gateway` | `block` | yes | Carries every operational scalar and the two transport sub-blocks. Required: configs missing the block fail to load. |
-| `defaults` | `block` | no | Holds the optional `defaults { ... }` block with the policy defaults (unknown_host, unknown_peer, relay_*, llm_*, human_*). nil when the block is absent — every field has a built-in default. |
+| `defaults` | `block` | no | Holds the optional `defaults { ... }` block with the policy defaults (unknown_host, unknown_peer, relay_*, flow_name_ttl, llm_*, human_*). nil when the block is absent — every field has a built-in default. |
 | `plugin` | `block` | no | Lists every `plugin "<name>" { source = "..." }` block at the top of the file. The loader spawns each subprocess (and registers its declared types) before running pass-1 symbol building, so plugin-supplied (kind, type) pairs are available by the time policy blocks are dispatched. |
 
 ## `gateway { ... }`
@@ -44,6 +44,7 @@ The gateway block carries operational settings — listen addresses, the WireGua
 | `public_url` | `string` | no | The canonical externally-reachable gateway URL. Used in generated control-plane links such as join targets, OAuth redirect URIs, and (when public_url has a host but wireguard.endpoint doesn't) the host clients dial for WireGuard. |
 | `state_dir` | `string` | no | The directory holding clawpatrol.db (and anything a plugin persists to disk under it). Defaults to ${HOME}/.clawpatrol. |
 | `dashboard_session_ttl` | `string` | no | How long a dashboard login session stays valid after the operator types the password. time.ParseDuration format ("24h", "30m"). Default 24h. |
+| `oidc` | `block` | no | OIDC, if present, replaces the dashboard root password with an OpenID Connect login. Requires public_url. |
 | `dashboard_config_writes` | `bool` | no | Allows authenticated dashboard users to append generated config snippets to the gateway HCL. Default false: config remains read-only and changes happen out-of-band. Enabling it hands every dashboard login full control of the gateway: rules, credential bindings, and tunnels, including `local_command` tunnels that run a program as the gateway's service user. Treat the dashboard password as a root credential when this is on, and keep it off for gateways whose dashboard is reachable beyond the operators you trust with that. |
 | `resolver` | `string` | no | The DNS resolver address the gateway uses for upstream lookups when the runtime needs an explicit resolver. |
 | `log_path` | `string` | no | LogPath, when set, appends every gateway log line (the same lines written to stderr: startup, config reloads, denials, tunnel and plugin events) to this file, created 0600. It is not an audit log: allowed requests are recorded in the state database and shown in the dashboard, not logged. The gateway never rotates the file. Opened right after state_dir is created, so a path inside state_dir works on a first run; lines logged while the config itself is being parsed go to stderr only. Changing it requires a restart. |
@@ -54,6 +55,24 @@ The gateway block carries operational settings — listen addresses, the WireGua
 | `genai_telemetry` | `block` | no | GenAITelemetry, if present, enables export of OpenTelemetry GenAI semantic-convention spans (gen_ai.*) for intercepted LLM requests. Requires the OTLP exporter to be configured (OTEL_EXPORTER_OTLP_ENDPOINT); without it there is nothing to export to. The block is opt-in: when absent, no gen_ai.* spans are emitted and there is no added per-request overhead. |
 | `wireguard` | `block` | no | WireGuard, if present, enables the embedded userspace WireGuard server. Required block when running WG-mode deployments. |
 | `tailscale` | `block` | no | Tailscale, if present, enables the embedded tsnet node and the Tailscale control plane (OAuth key minting, exit-node routing). Both transports may be enabled simultaneously. |
+| `secrets` | `block` | no | Sets options for the secret sources that credential `secret` blocks read. Optional: every field has a default. |
+
+**Nested block `oidc {}`:**
+
+The body of the `oidc { ... }` sub-block inside
+`gateway { ... }`. Presence of the block turns off the dashboard
+root password: `/__login` offers only the IdP login, and password
+sessions are refused. Peer API tokens and the tailnet operators
+allowlist are not affected.
+
+| Attribute | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `issuer` | `string` | yes | The IdP issuer URL. The gateway fetches `<issuer>/.well-known/openid-configuration` on first login. |
+| `client_id` | `string` | yes | The client registered at the IdP. The redirect URI to register is `<public_url>/__oidc/callback`. |
+| `client_secret` | `string` | no | Optional. Empty (and `$CLAWPATROL_OIDC_CLIENT_SECRET` unset) makes the gateway a public client that relies on PKCE alone. PKCE (S256) is sent in both modes. |
+| `scopes` | `[]string` | no | Requested at the IdP. Default `["openid", "email", "profile"]`. `openid` is added if missing. Add the scope your IdP needs to include the groups claim (often `groups`). |
+| `groups_claim` | `string` | no | Names the ID token claim that holds the user's groups. Default `groups`. The claim may be a string array or a single string. |
+| `allowed_groups` | `[]string` | yes | Lists the groups permitted to use the dashboard. A login passes when the groups claim contains any entry. Required: an empty list would let any IdP user in. |
 
 **Nested block `limits {}`:**
 
@@ -97,6 +116,7 @@ transport.
 |-----------|------|----------|-------------|
 | `subnet_cidr` | `string` | no | The private subnet assigned to onboarded clients. Required (e.g. "10.55.0.0/24"). |
 | `listen_port` | `int` | no | The UDP port the gateway binds for WG peers. Default 51820. |
+| `mtu` | `int` | no | The inner packet size in bytes for the gateway WireGuard TUN and enrolled bridges. Default 1420. Changes take effect on gateway restart. `clawpatrol run` and the macOS client always use 1420. |
 | `host_loopback_port` | `int` | no | The TCP port the gateway binds on 127.0.0.1 for host-local clients (single-host deployments where clawpatrol-run loops back to the gateway on the same box). Default 8443. Make it operator-controlled so two gateways can coexist on one host (dev/test, blue-green, multi-tenant) without colliding on the loopback landing pad. |
 | `endpoint` | `string` | no | The host:port advertised in client wg.conf as `Endpoint = ...`. Host defaults to public_url's host; port defaults to listen_port. Set only for split-host deployments (gateway sits behind a different hostname/IP for WG than for the dashboard). |
 | `interface` | `string` | no | The WireGuard interface name the gateway manages. Mostly irrelevant in userspace mode; leave unset. |
@@ -118,6 +138,23 @@ inside `gateway { ... }`. Presence of the block enables tsnet.
 | `oauth_client_id` | `string` | no | The OAuth client id used to mint per-device tailnet auth keys at approval time. |
 | `oauth_client_secret` | `string` | no | The OAuth client secret paired with OAuthClientID. |
 
+**Nested block `secrets {}`:**
+
+The body of the `secrets { ... }` sub-block inside
+`gateway { ... }`.
+
+| Attribute | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `kubernetes` | `block` | no | Sets options for credentials that have a `secret "kubernetes"` block. |
+
+**Nested block `kubernetes {}`:**
+
+The body of `secrets { kubernetes { ... } }`.
+
+| Attribute | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `refresh_interval` | `string` | no | The time between two reads of each Secret that a credential references. time.ParseDuration format. Default 30s. Minimum 1s. |
+
 ## `profile "<name>" { ... }`
 
 Names a set of credentials. Profiles bind to dashboard owners; an owner's profile determines which credentials — and, transitively via each credential's `endpoint` / `endpoints` binding, which endpoints — their gateway requests can reach. Rules ride along automatically because they're attached to endpoints.
@@ -136,7 +173,7 @@ profile "default" {
 
 Block syntax: `approver "<type>" "<name>" { ... }`
 
-Registered types: [`human_approver`](#approver-humanapprover), [`llm_approver`](#approver-llmapprover).
+Registered types: [`human_approver`](#approver-humanapprover), [`llm_approver`](#approver-llmapprover), [`webhook_approver`](#approver-webhookapprover).
 
 ### `approver "human_approver" "<name>"`
 
@@ -185,11 +222,94 @@ approver "llm_approver" "example" {
 }
 ```
 
+### `approver "webhook_approver" "<name>"`
+
+Posts a body-free request summary to an operator-owned HTTPS service and
+waits for a JSON `allow` or `deny` decision. The request uses an existing HTTP
+credential plugin for authentication. TLS authenticates the service response.
+Claw Patrol retries once after a transport error, HTTP `429`, or HTTP `5xx`.
+The retry uses `Retry-After` when supplied, or waits 500 milliseconds. The
+overall timeout includes both attempts. Other errors, timeouts, redirects, and
+invalid responses deny the action.
+
+| Attribute | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `url` | `string` | yes | Absolute HTTPS decision URL. User info, query strings, and fragments are rejected. |
+| `credential` | `ref(credential)` | yes | HTTP credential used to authenticate the webhook request. |
+| `timeout` | `int` | no | Overall timeout in seconds. Default `30`; maximum `600`. |
+
+```hcl
+credential "bearer_token" "approval-service" {}
+
+approver "webhook_approver" "access-control" {
+  url        = "https://approval.example.com/v1/decide"
+  credential = bearer_token.approval-service
+  timeout    = 90
+}
+```
+
+The request includes `peer:<agent-ip>` as `principal.id` and, when known, the
+device hostname as informational `principal.display_name`. The service must
+not use the display name for reusable grants. This version does not send body
+content and does not implement reusable or time-bound grants.
+
+Request body:
+
+```json
+{
+  "schema_version": 1,
+  "approver": "access-control",
+  "principal": {
+    "id": "peer:100.64.0.12",
+    "display_name": "build-agent-1",
+    "agent_ip": "100.64.0.12",
+    "profile": "production"
+  },
+  "policy": { "rule": "ssh-sensitive", "reason": "approval required" },
+  "target": { "endpoint": "build-host", "family": "ssh", "host": "build.example.com" },
+  "action": { "method": "exec", "path": "systemctl restart api" }
+}
+```
+
+The service returns HTTP `200` and exactly one JSON object:
+
+```json
+{
+  "schema_version": 1,
+  "decision": "allow",
+  "reason": "approved for this action",
+  "decided_by": "raj"
+}
+```
+
+`decision` must be exactly `allow` or `deny`. `reason` is optional and limited
+to 4 KiB. `decided_by` is optional and limited to 256 bytes.
+
 ## `credential` blocks
 
 Block syntax: `credential "<type>" "<name>" { ... }`
 
-Registered types: [`anthropic_manual_key`](#credential-anthropicmanualkey), [`anthropic_oauth_subscription`](#credential-anthropicoauthsubscription), [`aws_credential`](#credential-awscredential), [`basic_auth`](#credential-basicauth), [`bearer_token`](#credential-bearertoken), [`clickhouse_credential`](#credential-clickhousecredential), [`cookie_token`](#credential-cookietoken), [`discord_bot_token`](#credential-discordbottoken), [`gemini_api_key`](#credential-geminiapikey), [`github_oauth`](#credential-githuboauth), [`google_gke_credential`](#credential-googlegkecredential), [`header_token`](#credential-headertoken), [`mtls_credential`](#credential-mtlscredential), [`notion_mcp_oauth`](#credential-notionmcpoauth), [`notion_oauth`](#credential-notionoauth), [`openai_codex_oauth`](#credential-openaicodexoauth), [`passthrough`](#credential-passthrough), [`postgres_credential`](#credential-postgrescredential), [`signal_cli`](#credential-signalcli), [`slack_tokens`](#credential-slacktokens), [`ssh_key`](#credential-sshkey), [`tailscale_auth`](#credential-tailscaleauth), [`telegram_bot_token`](#credential-telegrambottoken).
+Registered types: [`anthropic_manual_key`](#credential-anthropicmanualkey), [`anthropic_oauth_subscription`](#credential-anthropicoauthsubscription), [`aws_credential`](#credential-awscredential), [`basic_auth`](#credential-basicauth), [`bearer_token`](#credential-bearertoken), [`clickhouse_credential`](#credential-clickhousecredential), [`cookie_token`](#credential-cookietoken), [`discord_bot_token`](#credential-discordbottoken), [`gemini_api_key`](#credential-geminiapikey), [`github_oauth`](#credential-githuboauth), [`google_gke_credential`](#credential-googlegkecredential), [`header_token`](#credential-headertoken), [`header_tokens`](#credential-headertokens), [`mtls_credential`](#credential-mtlscredential), [`notion_mcp_oauth`](#credential-notionmcpoauth), [`notion_oauth`](#credential-notionoauth), [`openai_codex_oauth`](#credential-openaicodexoauth), [`passthrough`](#credential-passthrough), [`postgres_credential`](#credential-postgrescredential), [`signal_cli`](#credential-signalcli), [`slack_tokens`](#credential-slacktokens), [`ssh_key`](#credential-sshkey), [`tailscale_auth`](#credential-tailscaleauth), [`telegram_bot_token`](#credential-telegrambottoken).
+
+### `secret "kubernetes" { ... }` (any credential with secret slots)
+
+Reads the credential's slot values from a Kubernetes Secret. The credential then reads no other source. Not valid on OAuth-flow or Tailscale credentials.
+
+| Attribute | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `name` | `string` | yes | Secret name. |
+| `namespace` | `string` | no | Secret namespace. Default: the gateway namespace. |
+| `key` | `string` | no | Secret key for the unnamed slot. Default `value`. |
+| `keys` | `map(string)` | no | Slot name to Secret key. A slot that is not in the map reads the key with the same name. |
+
+```hcl
+credential "mtls_credential" "corp-mtls" {
+  secret "kubernetes" {
+    name = "corp-tls"
+    keys = { cert = "tls.crt", key = "tls.key", ca = "ca.crt" }
+  }
+}
+```
 
 ### `credential "anthropic_manual_key" "<name>"`
 
@@ -320,6 +440,14 @@ credential "google_gke_credential" "example" {}
 
 ### `credential "header_token" "<name>"`
 
+Stamps the secret onto an arbitrary HTTP header,
+optionally prefixed.
+
+When a header_token credential uses a placeholder disambiguator, the
+incoming request must contain the exact configured header value
+`prefix + placeholder`. Placeholders found in other headers or
+embedded inside a larger header value do not select this credential.
+
 | Attribute | Type | Required | Description |
 |-----------|------|----------|-------------|
 | `header` | `string` | yes | The HTTP header name to overwrite with the secret value. |
@@ -328,6 +456,36 @@ credential "google_gke_credential" "example" {}
 ```hcl
 credential "header_token" "example" {
   header = "X-API-Key"
+}
+```
+
+### `credential "header_tokens" "<name>"`
+
+Stamps one secret slot onto each configured HTTP header.
+
+Use it when an upstream wants more than one secret on the same
+request, which one header_token cannot do: the gateway injects one
+credential per request, so two header_token credentials on one
+endpoint leave one header holding its placeholder. Each header maps
+to a named secret slot, filled like any multi-slot credential (the
+dashboard's connect form, or a secret source that reads named keys).
+The CLAWPATROL_SECRET_* environment store only carries its fixed slot
+names, so it cannot fill these.
+
+When a header_tokens credential uses a placeholder disambiguator, the
+request selects it when any configured header carries exactly the
+placeholder.
+
+| Attribute | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `headers` | `map[string]string` | yes | Maps each HTTP header to overwrite to the secret slot whose value it gets, e.g. { "DD-API-KEY" = "api_key" }. |
+
+```hcl
+credential "header_tokens" "example" {
+  headers = {
+    "DD-API-KEY"         = "api_key"
+    "DD-APPLICATION-KEY" = "app_key"
+  }
 }
 ```
 
@@ -475,7 +633,7 @@ credential "telegram_bot_token" "example" {}
 
 Block syntax: `endpoint "<type>" "<name>" { ... }`
 
-Registered types: [`clickhouse_https`](#endpoint-clickhousehttps), [`clickhouse_native`](#endpoint-clickhousenative), [`https`](#endpoint-https), [`kubernetes`](#endpoint-kubernetes), [`openai_codex_https`](#endpoint-openaicodexhttps), [`postgres`](#endpoint-postgres), [`ssh`](#endpoint-ssh).
+Registered types: [`clickhouse_https`](#endpoint-clickhousehttps), [`clickhouse_native`](#endpoint-clickhousenative), [`https`](#endpoint-https), [`kubernetes`](#endpoint-kubernetes), [`net`](#endpoint-net), [`openai_codex_https`](#endpoint-openaicodexhttps), [`postgres`](#endpoint-postgres), [`ssh`](#endpoint-ssh).
 
 ### `endpoint "clickhouse_https" "<name>"`
 
@@ -565,6 +723,29 @@ Family: `k8s`.
 endpoint "kubernetes" "example" {}
 ```
 
+### `endpoint "net" "<name>"`
+
+The firewall for flows that no other endpoint claims:
+plain TCP and UDP the gateway relays to the address the agent dialed.
+It has no attributes. Rules attach to it with `endpoint = net.<name>`
+and list the flows they cover in `destinations`.
+
+A profile that reaches a `net` endpoint, through a `passthrough`
+credential, gets default deny: a relayed flow is dropped unless a
+`net` rule in the profile allows it. A profile with no `net` endpoint
+is not enforced. The
+relay_destinations floor still runs first, and DNS to the gateway is
+never filtered. Do not name a `net` endpoint `unknown`; that name
+belongs to endpoint "https" "unknown".
+
+Family: `net`.
+
+_No configurable attributes._
+
+```hcl
+endpoint "net" "example" {}
+```
+
 ### `endpoint "openai_codex_https" "<name>"`
 
 Family: `http`.
@@ -633,6 +814,50 @@ endpoint "ssh" "example" {
 }
 ```
 
+## `enrollment` blocks
+
+Block syntax: `enrollment "<type>" "<name>" { ... }`
+
+Registered types: [`kubernetes_token_review`](#enrollment-kubernetestokenreview).
+
+### `enrollment "kubernetes_token_review" "<name>"`
+
+The body of an `enrollment
+"kubernetes_token_review" "<name>"` block. It authorizes Kubernetes
+workloads to self-enroll as transient WireGuard peers by verifying a
+projected ServiceAccount token with the Kubernetes TokenReview API.
+
+| Attribute | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `audience` | `string` | yes | Passed to Kubernetes TokenReview and must match the projected ServiceAccount token's audience. Required. |
+| `match` | `block` | yes | The repeated `match { ... }` rules. Each binds one namespace + service_account identity to a profile allowlist. At least one is required. |
+| `keepalive_interval` | `string` | no | The WireGuard persistent-keepalive interval (time.ParseDuration) the sidecar applies to enrolled peers and pushed to it at enroll. Optional; defaults to 25s and must be at least 10s (the floor is pinned to the gateway reaper's sample cadence). There is no upper bound: a longer interval just means fewer keepalive packets and a longer liveness window (keepalive_interval × keepalive_reap_count). |
+| `keepalive_reap_count` | `int` | no | How many missed keepalives elapse before an enrolled peer is reaped; the liveness window is keepalive_interval × keepalive_reap_count. Expressing it as a count keeps the safety ratio an integer that can't be misconfigured. Optional; defaults to 3. Set to 0 to disable reaping (and the sidecar's self-heal escalation) entirely; any other value must be 2 or greater. |
+| `tunnel_split_cidrs` | `[]string` | no | Ranges, such as the Pod and Service ranges, that the bridge routes through the Pod's original default gateway instead of the tunnel. The list adds routes; it does not limit the routes the CNI installs. It is not an enforcement control: use NetworkPolicy. |
+
+**Nested block `match {}`:**
+
+One identity → profile-binding rule inside a
+kubernetes_token_review enrollment.
+
+| Attribute | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `namespace` | `string` | yes | The pod must run in. Required. |
+| `service_account` | `string` | yes | The pod's token must belong to. Required. |
+| `profile_label` | `string` | no | The Pod label the clawpatrol profile is read from. Optional; defaults to "clawpatrol.dev/profile". |
+| `profiles` | `[]string` | yes | The allowlist of profiles a matched pod may bind. The value of the profile_label pod label must appear here. Required (at least one), and each must be a declared `profile "<name>"`. |
+
+```hcl
+enrollment "kubernetes_token_review" "example" {
+  audience = "example"
+  match {
+    namespace = "example"
+    service_account = "example"
+    profiles = ["example"]
+  }
+}
+```
+
 ## `rule` blocks
 
 Block syntax: `rule "<name>" { ... }`
@@ -655,6 +880,7 @@ been inferred from the endpoint refs.
 | `verdict` | `string` | no | The outcome when the rule matches. Set exactly one of `verdict` (`"allow"` / `"deny"`) or `approve`. |
 | `reason` | `string` | no | The operator-facing explanation recorded when the rule matches. |
 | `approve` | `[]ref(approver)` | no | A list of bare-name approver references. The approvers run in order; the request is allowed only if every stage approves. Set this *or* `verdict`, not both. |
+| `destinations` | `[]string` | no | Lists the flows a rule on a `net` endpoint covers. Each entry is `[proto://]<host \| *.suffix \| cidr>[:<ports>]`: proto is `tcp` (the default) or `udp`; ports is one port, a range (`8000-9000`) or a comma list, and any port when omitted. Write an IPv6 prefix with a port as `[2001:db8::/32]:443`. A host entry matches the names the gateway's DNS answers gave the destination address. TCP port 443 is routed by SNI before the `net` rules run, so there the SNI names the dialed host and is the only name a host entry matches. A flow matches when it matches any entry and the `condition`, if set. Only valid on `net` endpoints. |
 
 ```hcl
 rule {}

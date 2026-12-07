@@ -3,8 +3,8 @@
 Rules are how an operator decides what happens to a request:
 forward it, reject it, or route it through one or more
 **approvers** — a human acting from the dashboard or Slack, an
-LLM judging against a policy, or both in sequence (every approver
-must allow). Each rule is a block in `gateway.hcl` that targets
+LLM judging against a policy, an external HTTPS decision service,
+or a sequence of them (every approver must allow). Each rule is a block in `gateway.hcl` that targets
 one or more [endpoints](/docs/glossary/#endpoint), describes
 which requests it applies to (the `condition` CEL expression),
 and declares the outcome (`verdict = "allow" / "deny"`, or
@@ -261,6 +261,95 @@ command-string rules are best-effort (the agent chooses the invocation
 hard boundary.
 
 
+### `net` family
+
+Bound to `net` endpoints. A `net` rule decides the flows that no other
+endpoint claims: the transparent TCP relay, the UDP relay, and the TLS
+splice for `defaults.unknown_host = "passthrough"`. A profile that
+reaches a `net` endpoint is enforced: such a flow needs an allow rule,
+and a flow with no match is denied. A denied flow is closed.
+
+A peer's rules are the rules of every `net` endpoint in its profile. A
+profile reaches a `net` endpoint through a `passthrough` credential. A
+config with no profiles gives every peer every `net` rule. A profile
+with no `net` endpoint is not enforced, and its relayed flows pass as
+before. The gateway logs these profiles at load. A device whose
+profile is not declared gets no relayed flows. To deny all relayed
+flows for a profile, give it a `net` endpoint with no allow rule.
+
+```hcl
+endpoint "net" "egress" {}
+
+credential "passthrough" "egress" {
+  endpoint = net.egress
+}
+
+rule "egress-allow" {
+  endpoint     = net.egress
+  verdict      = "allow"
+  destinations = ["*.pypi.org:443", "udp://pool.ntp.org:123", "10.20.0.0/16:5432"]
+}
+
+rule "no-payments" {
+  endpoint     = net.egress
+  verdict      = "deny"
+  destinations = ["10.20.5.0/24"]
+  reason       = "payments subnet"
+}
+
+profile "ci" {
+  credentials = [passthrough.egress]
+}
+```
+
+Each `destinations` entry is `[proto://]<host | *.suffix | cidr>[:<ports>]`.
+The protocol is `tcp` (the default) or `udp`. `icmp` fails compile,
+because the gateway does not relay ICMP. Ports are one port, a range
+(`8000-9000`) or a comma list. With no ports, the entry matches any
+port. A bare IP is a single-address prefix. Write an IPv6 prefix with
+a port as `[2001:db8::/32]:443`. A rule matches when the flow matches
+any entry and the `condition`, if set. A rule with no `destinations`
+and no `condition` matches every flow.
+
+Names come from the gateway's DNS answers. When the gateway answers an
+A or AAAA query, it records the name for each address in the answer.
+The record lasts for the answer's TTL plus `defaults.flow_name_ttl`
+(default `10m`). A host entry matches when one of the names recorded
+for the destination address matches. On TCP port 443 the name is the
+SNI instead, because the gateway routes that port by SNI before the
+relay runs. The splice resolves the SNI and runs the rules on each
+address. A flow with no recorded name can still match a CIDR entry.
+
+| Variable | Type | Description |
+|----------|------|-------------|
+| `net.proto` | `string` | `"tcp"` or `"udp"` |
+| `net.dst_ip` | `string` | Destination address |
+| `net.dst_port` | `int` | Destination port |
+| `net.dst_host` | `string` | The SNI on port 443, else the newest recorded name; `""` when none |
+| `net.dst_hosts` | `list(string)` | All recorded names for the destination address |
+
+Order differs from the other families. Higher `priority` runs first,
+as usual. At equal priority, a deny runs before an allow. `approve`
+fails compile on a `net` rule, and so does a `credential` pin. Flows
+to the gateway's own address, DNS to the gateway and the dashboard
+port are always allowed. The gateway answers A and AAAA queries
+itself. It relays other record types to the resolver the agent
+addressed, and that relay is a flow to `udp://<resolver>:53`. Without
+an allow rule for it, the agent gets SERVFAIL. The `relay_destinations` floor runs before
+the `net` rules, and no rule can override it.
+
+Limits:
+
+- A deny by host name is best effort on ports other than 443. Names
+  on one address share their verdict, and a deny on any cached name
+  wins. If the agent reaches the address through another name, or the
+  denied name is no longer cached, the deny does not match. To block
+  an address for certain, deny its CIDR.
+- DNS over HTTPS or TLS to a public resolver records no names. Those
+  flows need a CIDR entry.
+- A client that keeps an address longer than the TTL plus
+  `flow_name_ttl` loses its name, and the flow is denied.
+
 ## How to create a rule
 
 Every rule shares the same outer skeleton. Field-by-field:
@@ -324,7 +413,8 @@ How an endpoint claims a given connection (SNI peek, destination IP,
 profile scoping) is described in
 [Architecture](/docs/architecture/). If no endpoint claims the
 flow, no rule evaluation happens — the connection is passed through
-verbatim.
+verbatim. When the peer's profile reaches a `net` endpoint, the `net`
+rules decide such a flow instead (see the `net` family above).
 
 ### Priority and first-match-wins
 
@@ -407,12 +497,17 @@ Patrol also posts an approval message to the configured Slack channel.
 By default the message carries a link back to the dashboard; setting
 `interactive = true` on the approver embeds in-channel "approve" and
 "deny" buttons so the reviewer can decide without leaving Slack.
+Webhook approvers synchronously post the current action summary to their
+configured HTTPS service. Only a valid `allow` response advances the chain.
 
 ### Default allow
 
 If no rule matches, the request is **allowed** — there is no global
 default-deny. Add a `priority = -100, verdict = "deny"` catch-all
 per endpoint to invert this.
+
+The `net` family is the exception. For a profile that reaches a `net`
+endpoint, a relayed flow with no matching rule is denied.
 
 ### Synchronous human approval and timeouts
 

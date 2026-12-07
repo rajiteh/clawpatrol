@@ -155,6 +155,16 @@
 
   <body>
     <img src="/claw-patrol-logo.svg" alt="Claw Patrol" class="logo" />
+    {{if .OIDC}}
+    <form method="GET" action="/__oidc/start">
+      <h1>Log in</h1>
+      {{if .Error}}
+      <p class="err">{{.Error}}</p>
+      {{end}}
+      <input type="hidden" name="next" value="{{.Next}}" />
+      <button type="submit" autofocus>Sign in with SSO</button>
+    </form>
+    {{else}}
     <form method="POST" action="/__login?next={{.Next}}">
       {{if .FirstRun}}
       <h1>Set dashboard password</h1>
@@ -180,5 +190,6 @@
       <button type="submit">Unlock</button>
       {{end}}
     </form>
+    {{end}}
   </body>
 </html>

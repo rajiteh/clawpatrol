@@ -87,6 +87,16 @@ Non-credentialled traffic is outside the security surface. If the
 agent bypasses the tunnel, it gets the same internet it would have
 without Claw Patrol — no credential leaks, just no protection.
 
+A `net` endpoint puts the relayed flows inside the policy: for a
+profile that reaches one, the gateway relays a TCP or UDP flow that no
+endpoint claims only when a `net` rule allows it (see
+[Rules](/docs/rules)). A profile with no `net` endpoint is not
+enforced, so give every profile that needs the firewall a `net`
+endpoint. This firewall covers only
+traffic that goes through the gateway. Traffic that leaves the agent
+host on another interface, for example the VPC CNI `v4if0` interface,
+is outside it. The gateway does not relay ICMP to external hosts.
+
 `defaults.unknown_host` decides what happens to HTTPS whose SNI
 matches no declared endpoint: `passthrough` (default) splices it
 unchanged, `deny` hangs up at the ClientHello, and `inspect`
@@ -116,6 +126,68 @@ disable them or deploy a stable prefix scheme. And an attacker on
 the same NAT shares the public v4, so pinning isn’t a standalone
 defence; it’s a blast-radius limiter for credentials that have
 already escaped.
+
+## Kubernetes enrollment (agent pods)
+
+Kubernetes enrollment is a remote-mode variant for stateless
+agent pods. The gateway and agents run in the same cluster, and each
+agent pod self-registers as a short-lived WireGuard peer using a
+projected ServiceAccount token. There is no durable join credential
+and no human approval step for each pod; authorization comes from
+Kubernetes TokenReview plus the gateway's enrollment allowlist.
+
+The pod has two different trust zones:
+
+- The **WireGuard sidecar init container** holds the pod networking
+  grant: `NET_ADMIN`. It creates its own TUN device and does not run
+  as a privileged container. It also holds the projected ServiceAccount
+  token, the WireGuard private key in memory, and the peer API token
+  used for env pushdown.
+- The **agent container** is the sandboxed execution environment. It
+  should drop all capabilities, and have no Kubernetes API token and
+  only a read-only mount of the shared handoff volume. The sidecar sends its own control-plane traffic around the
+  tunnel with a socket mark; `NET_ADMIN` or `NET_RAW` would let the
+  agent set that mark too.
+
+The shared volume is intentionally narrow. The sidecar writes the CA
+bundle, env exports, and `/clawpatrol/ready`; it must not write the
+WireGuard private key or peer API token where the agent can read them.
+The gateway also derives the pod's profile from the live Pod label,
+not from a client-submitted field, so an agent cannot choose a more
+privileged profile by changing the registration request.
+
+This is a pod-level network boundary. The sidecar replaces the default
+route of the pod network namespace, so traffic on the default route,
+DNS included, goes through the tunnel once setup is complete. Other
+routes stay outside the tunnel: the CNI's link and subnet routes,
+routes that a process in the pod adds later (for example `docker0`),
+and the enrollment's `tunnel_split_cidrs` ranges. The gateway does not
+see or audit that traffic. Use NetworkPolicy to control it. With the
+strict egress policy of the lockdown component, which allows only the
+gateway Pods, that traffic is blocked. Without such a policy, it is
+unaudited. This
+matches `clawpatrol join --whole-machine` with WireGuard, where the
+host's specific routes also stay outside the tunnel.
+
+The sidecar resolves the gateway API host and the WireGuard endpoint
+host through the pod's DNS configuration. The agent container shares
+that configuration (`/etc/hosts` and `/etc/resolv.conf`), and an agent
+that runs as root can change it. An agent that redirects these names
+can make the sidecar send its ServiceAccount token to a fake gateway.
+The bridge flag `--resolve <host>=<ip>` connects to a name without DNS,
+and the lockdown component uses it so that its egress policy needs no
+DNS rule. `--resolve` is a convenience, not a security control: names
+without an entry still use DNS. Limit the exposure outside the pod
+with TLS and a verified certificate, the gateway ingress policy, a
+short projected token lifetime, and a non-root agent container (see
+[Redirects to another
+gateway](kubernetes-enrollment.md#redirects-to-another-gateway)).
+
+The security bar is that
+the execution container does not receive the Kubernetes token, routing
+capabilities, peer API token, WireGuard private key, gateway
+state, or upstream credentials. Management APIs remain protected by
+the same app-layer dashboard auth described below.
 
 ## Local mode
 
@@ -317,6 +389,31 @@ before the dashboard ever serves a request:
 clawpatrol gateway --set-dashboard-password '<pw>' gateway.hcl
 ```
 
+### OIDC login (oidc block)
+
+With an `oidc {}` block the root password is off. There is no
+first-run step, `/__login` refuses password `POST`s, and the gate
+accepts only sessions minted by an OIDC login. Sessions minted in one
+mode are refused in the other, so adding the block ends every
+password session.
+
+The login is an authorization code flow with PKCE (S256):
+
+- `/__oidc/start` stores a random state, nonce and PKCE verifier on
+  the gateway (10-minute lifetime, single use) and binds the state to
+  the browser with an `HttpOnly` cookie scoped to `/__oidc/`.
+- `/__oidc/callback` requires the state cookie to match the `state`
+  parameter. This stops login CSRF: a callback URL started in another
+  browser fails. It then redeems the code with the verifier and
+  verifies the ID token signature, issuer, audience, expiry and nonce.
+- Access requires the configured groups claim to contain an entry of
+  `allowed_groups`. The block fails to load with an empty list.
+- The session is the same opaque `cp_session` token as password mode,
+  with `Secure` set when `public_url` is https.
+
+The gateway does not check the IdP again during a session. A user
+removed at the IdP keeps access until `dashboard_session_ttl` ends.
+
 ### Tailnet operator allowlist (tailscale block)
 
 When the `tailscale {}` block is declared the gateway can additionally
@@ -340,7 +437,8 @@ wildcard never matches an agent.
 Allowlist auth composes with password auth: either gets a request
 in. The first-run password is still mandatory, so an operator can
 always fall back to it (and tests / break-glass paths don’t depend
-on a working tailnet).
+on a working tailnet). With an `oidc {}` block the allowlist composes
+with OIDC login the same way, and there is no password.
 
 ### Untagged-key prohibition
 
@@ -359,7 +457,7 @@ Treat the comment block at that call site as load-bearing.
 
 ### Out of band
 
-`/api/onboard/{start,poll,claim}`, `/info`, `/ca.crt`, and the
+`/api/onboard/{start,poll,claim}`, `/info`, `/ca.crt`, `/readyz`, and the
 plugin webhook prefix (`/api/cred/...`) are intentionally
 reachable without the dashboard password — they carry their own
 auth (signed onboarding handshake; webhook signature header) or
