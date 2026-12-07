@@ -2086,6 +2086,15 @@ func (w *webMux) writeActionFixture(rw http.ResponseWriter, ev *Event) {
 		http.Error(rw, "policy not loaded", http.StatusServiceUnavailable)
 		return
 	}
+	if ev.Family == config.NetFamily {
+		fx, err := exportNetFixture(policy, ev)
+		if err != nil {
+			http.Error(rw, err.Error(), http.StatusBadRequest)
+			return
+		}
+		writeFixtureJSON(rw, ev, fx)
+		return
+	}
 	if ev.Endpoint == "" {
 		http.Error(rw, "action predates endpoint tracking; cannot export as fixture", 400)
 		return
@@ -2154,12 +2163,67 @@ func (w *webMux) writeActionFixture(rw http.ResponseWriter, ev *Event) {
 		http.Error(rw, fmt.Sprintf("endpoint family %q is not yet exportable", ep.Family), http.StatusNotImplemented)
 		return
 	}
+	writeFixtureJSON(rw, ev, fx)
+}
 
+func writeFixtureJSON(rw http.ResponseWriter, ev *Event, fx *Fixture) {
 	rw.Header().Set("Content-Type", "application/json")
 	rw.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s.json"`, ev.ID))
 	enc := json.NewEncoder(rw)
 	enc.SetIndent("", "  ")
 	_ = enc.Encode(fx)
+}
+
+// exportNetFixture builds a `net` fixture from a relayed flow event.
+// The flow fields come from the event's facets; a default deny has no
+// rule and no endpoint.
+func exportNetFixture(policy *config.CompiledPolicy, ev *Event) (*Fixture, error) {
+	if ev.Action != "allow" && ev.Action != "deny" {
+		return nil, fmt.Errorf("net action %q is not exportable as a fixture", ev.Action)
+	}
+	if ev.Rule == "" && ev.Action == "allow" {
+		return nil, fmt.Errorf("net allow without a rule is not exportable as a fixture")
+	}
+	if ev.Rule != "" && !strings.HasPrefix(ev.Reason, fmt.Sprintf("net rule %q", ev.Rule)) {
+		return nil, fmt.Errorf("net action was not decided by rule %q (the dial failed); cannot export as fixture", ev.Rule)
+	}
+	str := func(k string) string { s, _ := ev.Facets[k].(string); return s }
+	n := &NetAction{Proto: str("proto"), DstIP: str("dst_ip"), DstHost: str("dst_host")}
+	switch p := ev.Facets["dst_port"].(type) {
+	case int:
+		n.DstPort = p
+	case float64:
+		n.DstPort = int(p)
+	}
+	switch hs := ev.Facets["dst_hosts"].(type) {
+	case []string:
+		n.DstHosts = hs
+	case []any:
+		for _, h := range hs {
+			if s, ok := h.(string); ok {
+				n.DstHosts = append(n.DstHosts, s)
+			}
+		}
+	}
+	if _, err := n.Flow(); err != nil {
+		return nil, fmt.Errorf("net action has no complete flow recorded: %w", err)
+	}
+	profile := str("profile")
+	if policy.DeclaresProfiles() {
+		if _, ok := policy.Profiles[profile]; !ok {
+			return nil, fmt.Errorf("net action: peer profile %q is not in the policy; cannot export", profile)
+		}
+	} else {
+		profile = ""
+	}
+	m := Match{Verdict: ev.Action, Rule: ev.Rule, Reason: ev.Reason}
+	if ev.Rule != "" {
+		m.Reason = strings.TrimPrefix(strings.TrimPrefix(ev.Reason, fmt.Sprintf("net rule %q", ev.Rule)), ": ")
+	}
+	if ev.Endpoint != "" {
+		m.Endpoint = config.NetFamily + "." + ev.Endpoint
+	}
+	return &Fixture{Match: m, Action: Action{PeerIP: ev.AgentIP, Profile: profile, Net: n}}, nil
 }
 
 func validateHTTPFixtureBodyCapture(ev *Event) error {
@@ -2764,6 +2828,11 @@ type Event struct {
 	// the rule that produced its verdict (site/doc/clawpatrol-test.md).
 	Endpoint string `json:"endpoint,omitempty"`
 	Rule     string `json:"rule,omitempty"`
+
+	// DstHost is the name a `net` rule matched a relayed flow against:
+	// the TLS SNI, or the newest name the gateway's DNS answered for the
+	// destination address. Persisted inside Facets.
+	DstHost string `json:"dst_host,omitempty"`
 
 	// Credential is the bare name of the credential the dispatch site
 	// resolved for this request (what it set on
