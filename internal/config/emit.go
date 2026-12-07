@@ -217,31 +217,16 @@ func emitGatewayBlock(body *hclwrite.Body, s *GatewaySettings) {
 		}
 	}
 
+	if s.OIDC != nil {
+		emitOIDCBlock(gw, s.OIDC)
+	}
+
 	if s.WireGuard != nil {
 		emitWireGuardBlock(gw, s.WireGuard)
 	}
 	if s.Tailscale != nil {
 		emitTailscaleBlock(gw, s.Tailscale)
 	}
-	if s.OIDC != nil {
-		emitOIDCBlock(gw, s.OIDC)
-	}
-}
-
-func emitOIDCBlock(parent *hclwrite.Body, o *OIDCBlock) {
-	b := parent.AppendNewBlock("oidc", nil).Body()
-	b.SetAttributeValue("issuer", cty.StringVal(o.Issuer))
-	b.SetAttributeValue("client_id", cty.StringVal(o.ClientID))
-	if o.ClientSecret != "" {
-		b.SetAttributeValue("client_secret", cty.StringVal(o.ClientSecret))
-	}
-	if len(o.Scopes) > 0 {
-		b.SetAttributeValue("scopes", StringListVal(o.Scopes))
-	}
-	if o.GroupsClaim != "" {
-		b.SetAttributeValue("groups_claim", cty.StringVal(o.GroupsClaim))
-	}
-	b.SetAttributeValue("allowed_groups", StringListVal(o.AllowedGroups))
 }
 
 func emitWireGuardBlock(parent *hclwrite.Body, w *WireGuardBlock) {

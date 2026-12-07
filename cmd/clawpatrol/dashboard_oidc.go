@@ -435,7 +435,7 @@ func oidcGroupsAllowed(claim any, allowed []string) bool {
 // `oidc {}` set only OIDC sessions count; without it only the root
 // password session does. Switching modes therefore ends every session
 // minted under the other mode.
-func sessionPrincipal(username string, oidcOn bool) (principal, bool) {
+func (w *webMux) sessionPrincipal(username string, oidcOn bool) (principal, bool) {
 	if oidcOn {
 		id, ok := strings.CutPrefix(username, oidcSessionPrefix)
 		if !ok || id == "" {
@@ -446,7 +446,7 @@ func sessionPrincipal(username string, oidcOn bool) (principal, bool) {
 	if username != dashboardRootUsername {
 		return principal{}, false
 	}
-	return principal{Kind: principalDashboardPassword, Owner: dashboardRootUsername}, true
+	return w.dashboardPasswordPrincipal(), true
 }
 
 func sortedKeys(m map[string]any) []string {
