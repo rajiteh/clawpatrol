@@ -141,6 +141,71 @@ clawpatrol gateway --set-dashboard-password '<password>' gateway.hcl
 clawpatrol gateway --reset-dashboard-password gateway.hcl
 ```
 
+### Single sign-on (OIDC)
+
+An `oidc {}` block replaces the root password with a login at your
+OpenID Connect provider (IdP). Access is decided by a groups claim in
+the ID token:
+
+```hcl
+gateway {
+  public_url = "https://clawpatrol.example.com"
+
+  oidc {
+    issuer         = "https://idp.example.com"
+    client_id      = "clawpatrol"
+    client_secret  = "{{secret:OIDC_CLIENT_SECRET}}" # optional
+    scopes         = ["openid", "email", "profile", "groups"]
+    groups_claim   = "groups"                     # default
+    allowed_groups = ["clawpatrol-operators"]
+  }
+}
+```
+
+Register `<public_url>/__oidc/callback` as the redirect URI at the
+IdP. `public_url` must be the URL browsers use to reach the dashboard.
+
+When the block is present:
+
+- `/__login` shows only a **Sign in with SSO** button. Password logins
+  and existing password sessions are refused.
+- A login passes when the groups claim contains any entry of
+  `allowed_groups`. The claim can be a string array or one string.
+  The gateway logs each denied login with the claim names the token
+  carried, so you can see when the IdP does not send the claim.
+- The dashboard records the `email` claim (skipped when
+  `email_verified` is false), else `preferred_username`, else `sub`,
+  as the operator identity, for example on HITL decisions.
+- Peer API tokens, device enrollment and the tailnet `operators`
+  allowlist work as before.
+
+Every login uses PKCE (S256). `client_secret` is optional: without it
+(and without `$CLAWPATROL_OIDC_CLIENT_SECRET`) the gateway is a public
+client. IdP settings for each mode:
+
+| IdP | Public client (no secret) | Confidential client |
+|-----|---------------------------|---------------------|
+| Keycloak | Client authentication off, PKCE method S256 | Client authentication on |
+| Okta | App type "Single-Page App" or "Native", PKCE required | App type "Web" |
+| Authentik, Dex | Public client | Confidential client |
+| Entra ID | Platform "Mobile and desktop", allow public client flows | Platform "Web" with a client secret |
+| Google | Not supported: Google always issues a secret | OAuth client type "Web application" |
+
+Sessions last `dashboard_session_ttl` (default 24h) from login. The
+gateway does not check the IdP again during a session, so removing a
+user from the allowed group takes effect at their next login. To end
+every OIDC session now, delete the rows from the state database:
+
+```bash
+sqlite3 <state_dir>/clawpatrol.db "DELETE FROM dashboard_sessions WHERE username LIKE 'oidc:%'"
+```
+
+**Break-glass:** if the IdP is down, remove the `oidc {}` block. The
+gateway reloads the config and the root password works again. If no
+root password exists yet, the first-run "set password" form opens to
+anyone who can reach the dashboard. Set one in advance with
+`--set-dashboard-password`.
+
 ### Where to bind the dashboard
 
 `gateway.dashboard_listen` is the dashboard's host-side HTTP bind.
