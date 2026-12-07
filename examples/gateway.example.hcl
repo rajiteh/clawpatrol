@@ -64,6 +64,17 @@ gateway {
   # With the `tailscale {}` block you can additionally allowlist
   # operator tailnet logins so they get in without typing the
   # password — see `operators` inside the tailscale block below.
+  #
+  # An `oidc {}` block replaces the root password with an SSO login.
+  # Register <public_url>/__oidc/callback at the IdP. client_secret
+  # is optional (PKCE is always used).
+  #
+  # oidc {
+  #   issuer         = "https://idp.example.com"
+  #   client_id      = "clawpatrol"
+  #   scopes         = ["openid", "email", "profile", "groups"]
+  #   allowed_groups = ["clawpatrol-operators"]
+  # }
 
   wireguard {
     subnet_cidr = "10.55.0.0/24"

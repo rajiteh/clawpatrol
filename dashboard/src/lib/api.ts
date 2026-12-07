@@ -462,7 +462,7 @@ export async function decideHITL(id: string, allow: boolean): Promise<HITLResolv
 //     matched the dashboard_operators allowlist; user = that login.
 //   - "" (empty): unauthenticated — only seen briefly between login
 //     redirects, the SPA shouldn't render in this state.
-export type AuthMethod = "password" | "tailscale" | "";
+export type AuthMethod = "password" | "oidc" | "tailscale" | "";
 
 export type Whoami = {
   user: string;
