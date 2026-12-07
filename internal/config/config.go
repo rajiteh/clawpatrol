@@ -176,6 +176,10 @@ type GatewaySettings struct {
 	// format ("24h", "30m"). Default 24h.
 	DashboardSessionTTL string `hcl:"dashboard_session_ttl,optional"`
 
+	// OIDC, if present, replaces the dashboard root password with an
+	// OpenID Connect login. Requires public_url.
+	OIDC *OIDCBlock `hcl:"oidc,block"`
+
 	// DashboardConfigWrites allows authenticated dashboard users to
 	// append generated config snippets to the gateway HCL. Default
 	// false: config remains read-only and changes happen out-of-band.
@@ -1195,6 +1199,8 @@ func validateOperational(gw *Gateway) hcl.Diagnostics {
 			}
 		}
 	}
+
+	diags = append(diags, validateOIDC(gw)...)
 
 	if gw.Settings.DashboardSessionTTL != "" {
 		if _, err := DashboardSessionTTLFromString(gw.Settings.DashboardSessionTTL); err != nil {
