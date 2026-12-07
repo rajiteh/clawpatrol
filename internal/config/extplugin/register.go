@@ -103,7 +103,18 @@ func validateManifestShape(resp *pb.ManifestResponse) hcl.Diagnostics {
 // Credential registration
 // =====================================================================
 
+// credentialSecretBlock is the framework-level block name every
+// credential accepts. External schemas cannot declare it.
+const credentialSecretBlock = "secret"
+
 func registerCredential(client *Client, pluginName string, decl *pb.CredentialDecl) hcl.Diagnostics {
+	if decl.Schema != nil {
+		for _, f := range decl.Schema.Fields {
+			if f.Name == credentialSecretBlock {
+				return fail("plugin %q credential %q: declared reserved attribute %q (the framework owns the credential `secret` block)", pluginName, decl.TypeName, f.Name)
+			}
+		}
+	}
 	spec, err := schemaToSpec(decl.Schema)
 	if err != nil {
 		return fail("plugin %q credential %q: %v", pluginName, decl.TypeName, err)
