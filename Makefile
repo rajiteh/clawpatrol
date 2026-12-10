@@ -17,7 +17,8 @@ validate-examples: dashboard
 	git ls-files '*.hcl' | grep -E '^(examples|e2e)/' | grep -v '^$(E2E_OVERLAY)/' | while read -r f; do \
 		echo "validate $$f"; "$$bin" validate "$$f"; \
 	done; \
-	$(MAKE) --no-print-directory validate-e2e-overlay BIN="$$bin"
+	$(MAKE) --no-print-directory validate-e2e-overlay BIN="$$bin"; \
+	$(MAKE) --no-print-directory validate-e2e-broker BIN="$$bin"
 
 validate-e2e-overlay:
 	@set -e; d="$$(mktemp -d)"; \
@@ -28,6 +29,14 @@ validate-e2e-overlay:
 	echo placeholder > "$$d/secrets/ca.crt"; \
 	echo "validate $(E2E_OVERLAY) (base)"; "$(BIN)" validate "$$d/base"; \
 	echo "validate $(E2E_OVERLAY) (secrets)"; "$(BIN)" validate "$$d/secrets"
+
+# validate-e2e-broker validates the brokered credential checks of the e2e
+# overlay: base with broker/broker.hcl in place of profile.hcl.
+.PHONY: validate-e2e-broker
+validate-e2e-broker:
+	@set -e; d="$$(mktemp -d)"; trap 'rm -f "$$d"/*.hcl; rmdir "$$d"' EXIT; \
+	cp $(E2E_OVERLAY)/gateway.hcl $(E2E_OVERLAY)/broker/broker.hcl "$$d/"; \
+	echo "validate $(E2E_OVERLAY) (broker)"; "$(BIN)" validate "$$d"
 
 # e2e drives the Kubernetes WireGuard enrollment flow against a local kind
 # cluster (see e2e/kubernetes-wireguard-e2e.sh for prerequisites + knobs).
