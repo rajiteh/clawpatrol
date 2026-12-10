@@ -77,6 +77,19 @@ The script validates:
   token. A changed Secret takes effect within the refresh interval with no
   restart. A deleted Secret gives a "not configured" log line and no
   injection (set `CLAWPATROL_E2E_CHECK_SECRETS=0` to skip),
+- brokered credentials: the script builds a fake broker
+  (`e2e/fakebroker`, in an image on top of the e2e image), runs it from
+  `broker/fake-broker.yaml`, and replaces `profile.hcl` with
+  `broker/broker.hcl`, a `bearer_token` credential for the cluster API server
+  that gets its value from the fake broker. The gateway gets
+  `SSL_CERT_FILE` set to the cluster CA. For each fake broker mode the agent
+  sends a `SelfSubjectReview`: `ok` and a grant with `extras` and unknown
+  fields inject the token; a grant with no value gives 502 and a missing-slot
+  log line; `denied`, `not_connected` and `pod_gone` give 403; a 500 and a
+  wrong `schema_version` give 502. The grant request must name the agent
+  Pod, and the gateway token must have audience `agent-connect-grant`. The
+  gateway log must not contain a brokered value (set
+  `CLAWPATROL_E2E_CHECK_BROKER=0` to skip),
 - graceful deregistration and peer revocation.
 
 By default the script deletes the e2e namespaces and cluster-scoped RBAC

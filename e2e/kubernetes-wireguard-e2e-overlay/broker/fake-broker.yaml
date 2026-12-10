@@ -1,0 +1,33 @@
+# Brokered credential checks: the fake grant service. The script builds the
+# image (clawpatrol image plus e2e/fakebroker) and applies this file.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: clawpatrol-e2e-fake-broker
+  namespace: clawpatrol-e2e
+  labels:
+    app: clawpatrol-e2e-fake-broker
+spec:
+  automountServiceAccountToken: false
+  containers:
+    - name: broker
+      image: clawpatrol-e2e-fake-broker:dev
+      imagePullPolicy: IfNotPresent
+      command: ["/usr/local/bin/fakebroker", "-listen", ":8080"]
+      ports:
+        - containerPort: 8080
+      readinessProbe:
+        httpGet: { path: /healthz, port: 8080 }
+        periodSeconds: 2
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: clawpatrol-e2e-fake-broker
+  namespace: clawpatrol-e2e
+spec:
+  selector:
+    app: clawpatrol-e2e-fake-broker
+  ports:
+    - port: 8080
+      targetPort: 8080
