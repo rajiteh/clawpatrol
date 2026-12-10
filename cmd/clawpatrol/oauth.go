@@ -1279,6 +1279,10 @@ func (w *webMux) apiOAuthStart(rw http.ResponseWriter, r *http.Request) {
 		http.Error(rw, "no oauth integration: "+id, 400)
 		return
 	}
+	if bs, ok := w.g.brokers.Status(id); ok {
+		http.Error(rw, brokeredStoreError(bs.Ref), http.StatusConflict)
+		return
+	}
 	// User may opt into additional scopes (e.g. SSH/GPG key management
 	// for github_oauth) at connect time. Merge into base scopes so the
 	// declared defaults remain mandatory — narrowing scope at the UI
