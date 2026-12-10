@@ -34,6 +34,9 @@ type gatewaySecretStore struct {
 	oauth *OAuthRegistry
 	env   runtime.SecretStore
 	k8s   *k8sSecretSource
+	// brokered reports a credential with a `secret "broker"` block. Such
+	// a credential has no value outside the request path.
+	brokered func(string) bool
 }
 
 func newGatewaySecretStore(db *sql.DB, oauth *OAuthRegistry, k8s *k8sSecretSource) runtime.SecretStore {
@@ -52,6 +55,9 @@ func (s *gatewaySecretStore) SetCredentialSlot(name, slot, value string) error {
 }
 
 func (s *gatewaySecretStore) Get(name string) (runtime.Secret, error) {
+	if s.brokered != nil && s.brokered(name) {
+		return runtime.Secret{}, nil
+	}
 	if s.k8s.Has(name) {
 		return s.k8s.Get(name)
 	}
