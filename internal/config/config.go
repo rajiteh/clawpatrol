@@ -690,6 +690,7 @@ type Policy struct {
 	Rules       map[string]*Entity
 	Tunnels     map[string]*Entity
 	Enrollments map[string]*Entity
+	Brokers     map[string]*Entity
 
 	Profiles map[string]*Profile
 
@@ -1115,6 +1116,7 @@ func loadFiles(files []*hcl.File, configDir string, diags hcl.Diagnostics) (*Gat
 		Rules:       make(map[string]*Entity),
 		Tunnels:     make(map[string]*Entity),
 		Enrollments: make(map[string]*Entity),
+		Brokers:     make(map[string]*Entity),
 		Profiles:    make(map[string]*Profile),
 	}
 
@@ -1413,6 +1415,7 @@ func extractPolicyBlocks(body hcl.Body) (hcl.Blocks, hcl.Diagnostics) {
 	schema := &hcl.BodySchema{
 		Blocks: []hcl.BlockHeaderSchema{
 			{Type: "approver", LabelNames: []string{"type", "name"}},
+			{Type: "broker", LabelNames: []string{"type", "name"}},
 			{Type: "credential", LabelNames: []string{"type", "name"}},
 			{Type: "endpoint", LabelNames: []string{"type", "name"}},
 			{Type: "enrollment", LabelNames: []string{"type", "name"}},
@@ -1501,7 +1504,7 @@ func decodePolicyBlocks(p *Policy, table *SymbolTable, evalCtx *hcl.EvalContext,
 	// ordering — symbols are populated in pass 1 — but matching decode
 	// order to compile order keeps Order[] stable across the file's
 	// declaration sequence and avoids surprising readers.
-	for _, kind := range []Kind{KindApprover, KindCredential, KindTunnel, KindEndpoint, KindRule, KindEnrollment} {
+	for _, kind := range []Kind{KindApprover, KindBroker, KindCredential, KindTunnel, KindEndpoint, KindRule, KindEnrollment} {
 		for _, sym := range table.byKind[kind] {
 			plugin := Lookup(sym.Kind, sym.Type)
 			if plugin == nil {
@@ -1559,6 +1562,8 @@ func decodePolicyBlocks(p *Policy, table *SymbolTable, evalCtx *hcl.EvalContext,
 				p.Rules[sym.Name] = ent
 			case KindEnrollment:
 				p.Enrollments[sym.Name] = ent
+			case KindBroker:
+				p.Brokers[sym.Name] = ent
 			}
 			p.Order = append(p.Order, sym.Name)
 		}
@@ -1566,6 +1571,7 @@ func decodePolicyBlocks(p *Policy, table *SymbolTable, evalCtx *hcl.EvalContext,
 
 	diags = append(diags, validateCredentialBindings(p)...)
 	diags = append(diags, validateCredentialSecretRefs(p)...)
+	diags = append(diags, validateProfileBrokeredCredentials(p)...)
 	diags = append(diags, validateProfileDisambiguators(p, table)...)
 
 	_ = configDir // file-include resolution will use this in a follow-up

@@ -2,7 +2,7 @@
 
 A clawpatrol gateway config mixes **operational** settings in the
 required top-level `gateway { ... }` block with **policy** blocks.
-Policy blocks (`approver`, `credential`, `tunnel`, `endpoint`, `enrollment`, `rule`)
+Policy blocks (`approver`, `broker`, `credential`, `tunnel`, `endpoint`, `enrollment`, `rule`)
 dispatch to a plugin chosen by the block's first label.
 
 ## How to read this page
@@ -19,12 +19,12 @@ Each block section lists the attributes the loader accepts, with:
 - **Required** — `yes` if the loader rejects the block when the
   attribute is missing.
 
-Plugin-dispatched kinds (`approver`, `credential`, `tunnel`, `endpoint`, `enrollment`, `rule`)
+Plugin-dispatched kinds (`approver`, `broker`, `credential`, `tunnel`, `endpoint`, `enrollment`, `rule`)
 list one subsection per registered type.
 
 ## Top-level blocks
 
-Operational settings live under the required top-level `gateway { ... }` block. The optional `defaults { ... }` block carries policy fallbacks. Labeled policy blocks (`profile`, `approver`, `credential`, `endpoint`, `enrollment`, `rule`, `tunnel`) are documented in their own sections.
+Operational settings live under the required top-level `gateway { ... }` block. The optional `defaults { ... }` block carries policy fallbacks. Labeled policy blocks (`profile`, `approver`, `broker`, `credential`, `endpoint`, `enrollment`, `rule`, `tunnel`) are documented in their own sections.
 
 | Attribute | Type | Required | Description |
 |-----------|------|----------|-------------|
@@ -204,6 +204,33 @@ approver "llm_approver" "example" {
 }
 ```
 
+## `broker` blocks
+
+Block syntax: `broker "<type>" "<name>" { ... }`
+
+Registered types: [`webhook_broker`](#broker-webhookbroker).
+
+### `broker "webhook_broker" "<name>"`
+
+Gets credential values from an HTTPS broker service.
+
+| Attribute | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `url` | `string` | yes | The absolute HTTPS URL of the broker endpoint. The gateway sends POST to it as is. No user info, query or fragment. |
+| `token_file` | `string` | no | Holds the bearer token for the broker, usually a projected ServiceAccount token. The gateway reads it again for each call. Default: /var/run/secrets/clawpatrol/broker/token. |
+| `ca_file` | `string` | no | A PEM file of CA certificates added to the system roots to verify the broker. |
+| `allow_insecure` | `bool` | no | Allows an http URL. For tests only. |
+| `timeout` | `string` | no | The limit for one broker call, TLS included. 1s to 30s. Default: 5s. |
+| `max_cache_ttl` | `string` | no | The longest time the gateway keeps a grant. The lower of this and the broker's ttl_seconds applies. 1s to 3600s. Default: 60s. |
+| `refusal_cache_ttl` | `string` | no | How long the gateway keeps a refusal. 0s to 60s. Default: 5s. |
+| `refresh_after` | `float64` | no | The fraction of the held TTL after which a cache hit starts a background refresh. 0.5 to 0.95. Default: 0.75. |
+
+```hcl
+broker "webhook_broker" "example" {
+  url = "https://broker.example.test/v1/grant"
+}
+```
+
 ## `credential` blocks
 
 Block syntax: `credential "<type>" "<name>" { ... }`
@@ -226,6 +253,25 @@ credential "mtls_credential" "corp-mtls" {
   secret "kubernetes" {
     name = "corp-tls"
     keys = { cert = "tls.crt", key = "tls.key", ca = "ca.crt" }
+  }
+}
+```
+
+### `secret "broker" { ... }` (`github_oauth`, `bearer_token`, `header_token`)
+
+Gets the credential's slot values from a `broker` block for each request, for the enrolled workload that sent the request. The broker returns `value` for the unnamed slot and `extras` keys for named slots. If the broker refuses or fails, the request fails with `403` or `502` and the placeholder is never forwarded. Valid only on HTTPS endpoints. A profile can bind at most one brokered credential for each endpoint.
+
+| Attribute | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `via` | `ref(broker)` | yes | The broker block, for example `webhook_broker.delegated`. |
+| `name` | `string` | yes | The name the broker resolves. Matches `^[a-z0-9-]{1,63}$`. |
+
+```hcl
+credential "github_oauth" "owner-github" {
+  endpoint = https.github
+  secret "broker" {
+    via  = webhook_broker.delegated
+    name = "github-delegated"
   }
 }
 ```

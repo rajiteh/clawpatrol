@@ -67,6 +67,10 @@ type CompiledPolicy struct {
 	// and the shared liveness policy.
 	Enrollments       []*CompiledEnrollment
 	EnrollmentsByName map[string]*CompiledEnrollment
+
+	// Brokers are the declared `broker` blocks in declaration order.
+	Brokers       []*CompiledBroker
+	BrokersByName map[string]*CompiledBroker
 }
 
 // CompiledProfile binds an identity to the endpoint set its requests
@@ -333,6 +337,7 @@ func Compile(gw *Gateway) (*CompiledPolicy, error) {
 		Credentials:       p.Credentials,
 
 		EnrollmentsByName: map[string]*CompiledEnrollment{},
+		BrokersByName:     map[string]*CompiledBroker{},
 	}
 
 	// Compile tunnels first so endpoint compilation can resolve
@@ -498,6 +503,8 @@ func Compile(gw *Gateway) (*CompiledPolicy, error) {
 	if err := compileEnrollments(cp, p); err != nil {
 		return nil, err
 	}
+
+	compileBrokers(cp, p)
 
 	return cp, nil
 }
