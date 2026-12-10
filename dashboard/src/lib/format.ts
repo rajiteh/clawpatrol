@@ -133,25 +133,65 @@ export function statusColorClass(status: string | undefined): string {
 }
 
 // sourceLabel names where a read-only credential gets its value.
-export function sourceLabel(i: { source?: { secret: string } | null }): string {
-  return i.source ? "Kubernetes Secret " + i.source.secret : "";
+export function sourceLabel(i: {
+  source?: { kind?: string; secret: string; broker?: { ref: string } } | null;
+}): string {
+  const s = i.source;
+  if (!s) return "";
+  if (s.kind === "broker") return "Brokered by " + (s.broker?.ref ?? "a broker");
+  return "Kubernetes Secret " + s.secret;
 }
 
 // sourceStatus is the status line for a credential that reads a
 // Kubernetes Secret, or "" for other credentials.
 export function sourceStatus(
   i: {
-    source?: { pending?: boolean; missing?: boolean; fetched_at?: number; error?: string } | null;
+    source?: {
+      kind?: string;
+      pending?: boolean;
+      missing?: boolean;
+      fetched_at?: number;
+      error?: string;
+      broker?: BrokerStatusFields;
+    } | null;
     verify_error?: string;
   },
   connected: boolean,
 ): string {
   const s = i.source;
   if (!s) return "";
+  if (s.kind === "broker") return brokerStatusLabel(s.broker);
   if (s.pending) return s.error ? "cannot read Secret: " + s.error : "reading Secret";
   if (s.missing) return "Secret not found";
   if (i.verify_error && !connected) return "verification failed: " + i.verify_error;
   const read = s.fetched_at ? "read " + fmtDateTime(s.fetched_at * 1000) : "";
   const base = connected ? read || "connected" : "Secret has no value for this credential";
   return s.error ? base + " · last read failed: " + s.error : base;
+}
+
+type BrokerStatusFields = {
+  entries: number;
+  last_result?: Record<string, number>;
+  last_error_at?: number;
+  last_error?: string;
+  last_missing_slot?: string;
+  client_error?: string;
+};
+
+// brokerStatusLabel is the status line for a brokered credential: the
+// cache entries, the last result per class, the last error and the last
+// missing slot.
+export function brokerStatusLabel(b: BrokerStatusFields | undefined): string {
+  if (!b) return "no broker status";
+  if (b.client_error) return "broker client error: " + b.client_error;
+  const parts = [b.entries + (b.entries === 1 ? " grant cached" : " grants cached")];
+  const results = Object.entries(b.last_result ?? {}).sort((x, y) => y[1] - x[1]);
+  for (const [cls, t] of results) parts.push(cls + " " + fmtDateTime(t));
+  if (b.last_error_at) {
+    parts.push(
+      "last error " + fmtDateTime(b.last_error_at) + (b.last_error ? ": " + b.last_error : ""),
+    );
+  }
+  if (b.last_missing_slot) parts.push("missing slot " + b.last_missing_slot);
+  return parts.join(" · ");
 }

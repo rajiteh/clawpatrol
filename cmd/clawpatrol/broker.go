@@ -473,17 +473,18 @@ func (g *Gateway) injectionSecret(cred *config.Entity, brokerSec *runtime.Secret
 	return g.secrets.Get(cred.Symbol.Name)
 }
 
-// brokerStatusView is the dashboard view of one broker.
+// brokerStatusView is the dashboard view of one broker. Times are Unix
+// milliseconds. It never carries a credential value.
 type brokerStatusView struct {
-	Name            string            `json:"name"`
-	Type            string            `json:"type"`
-	Ref             string            `json:"ref"`
-	Entries         int               `json:"entries"`
-	LastResult      map[string]string `json:"last_result,omitempty"`
-	LastErrorAt     string            `json:"last_error_at,omitempty"`
-	LastError       string            `json:"last_error,omitempty"`
-	LastMissingSlot string            `json:"last_missing_slot,omitempty"`
-	ClientError     string            `json:"client_error,omitempty"`
+	Name            string           `json:"name"`
+	Type            string           `json:"type"`
+	Ref             string           `json:"ref"`
+	Entries         int              `json:"entries"`
+	LastResult      map[string]int64 `json:"last_result,omitempty"`
+	LastErrorAt     int64            `json:"last_error_at,omitempty"`
+	LastError       string           `json:"last_error,omitempty"`
+	LastMissingSlot string           `json:"last_missing_slot,omitempty"`
+	ClientError     string           `json:"client_error,omitempty"`
 }
 
 // Status returns the dashboard view of the broker that a credential
@@ -506,13 +507,13 @@ func (s *brokerSource) Status(credential string) (brokerStatusView, bool) {
 	v.Ref = v.Type + "." + bc.Via
 	if st := s.stats[bc.Via]; st != nil {
 		if len(st.LastResult) > 0 {
-			v.LastResult = map[string]string{}
+			v.LastResult = map[string]int64{}
 			for class, t := range st.LastResult {
-				v.LastResult[class] = t.UTC().Format(time.RFC3339Nano)
+				v.LastResult[class] = t.UnixMilli()
 			}
 		}
 		if !st.LastErrorAt.IsZero() {
-			v.LastErrorAt = st.LastErrorAt.UTC().Format(time.RFC3339Nano)
+			v.LastErrorAt = st.LastErrorAt.UnixMilli()
 			v.LastError = st.LastError
 		}
 		v.LastMissingSlot = st.LastMissingSlot
@@ -520,4 +521,32 @@ func (s *brokerSource) Status(credential string) (brokerStatusView, bool) {
 	s.mu.RUnlock()
 	v.Entries = s.cache.Len(bc.Via)
 	return v, true
+}
+
+// brokeredRow returns the dashboard row of a brokered credential. The
+// row has no slots, no OAuth flow and no stored state: the broker
+// supplies the value for each pod, so the dashboard shows it as
+// read-only.
+func brokeredRow(row IntegrationRow, secret string, st brokerStatusView) IntegrationRow {
+	return IntegrationRow{
+		ID:          row.ID,
+		Name:        row.Name,
+		Type:        row.Type,
+		Passthrough: row.Passthrough,
+		Profiles:    row.Profiles,
+		Endpoints:   row.Endpoints,
+		Config:      row.Config,
+		Connected:   st.ClientError == "",
+		Source: &CredentialSourceUI{
+			Kind:   config.SecretSourceBroker,
+			Secret: secret,
+			Broker: &st,
+		},
+	}
+}
+
+// brokeredStoreError is the dashboard error for an attempt to set, clear
+// or connect a brokered credential.
+func brokeredStoreError(ref string) string {
+	return "credential is brokered by " + ref + "; the broker supplies the value"
 }
