@@ -1312,6 +1312,10 @@ func (w *webMux) apiCredentialsSet(rw http.ResponseWriter, r *http.Request) {
 		http.Error(rw, "credential reads Kubernetes Secret "+secret+"; change the Secret instead", http.StatusConflict)
 		return
 	}
+	if bs, ok := w.g.brokers.Status(body.ID); ok {
+		http.Error(rw, brokeredStoreError(bs.Ref), http.StatusConflict)
+		return
+	}
 	defer w.lockCredentialSave(body.ID)()
 	verifier, hasVerifier := ent.Body.(runtime.CredentialVerifier)
 	// Snapshot the material before the write so an inconclusive probe
@@ -1473,6 +1477,10 @@ func (w *webMux) apiCredentialsClear(rw http.ResponseWriter, r *http.Request) {
 	// entry.
 	if policy := w.g.policy.Load(); policy == nil || policy.Credentials[body.ID] == nil {
 		http.Error(rw, "unknown credential: "+body.ID, 404)
+		return
+	}
+	if bs, ok := w.g.brokers.Status(body.ID); ok {
+		http.Error(rw, brokeredStoreError(bs.Ref), http.StatusConflict)
 		return
 	}
 	defer w.lockCredentialSave(body.ID)()

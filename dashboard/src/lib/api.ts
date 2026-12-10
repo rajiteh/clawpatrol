@@ -98,14 +98,15 @@ export type Integration = {
   // carries a provider response body or token material.
   refresh_error?: string;
   // Set when the credential reads its value from a Kubernetes Secret
-  // (a `secret "kubernetes"` block in the HCL). The dashboard shows
-  // such a credential as read-only.
+  // (a `secret "kubernetes"` block in the HCL) or from a broker (a
+  // `secret "broker"` block). The dashboard shows such a credential as
+  // read-only.
   source?: CredentialSource | null;
 };
 
 export type CredentialSource = {
-  kind: "kubernetes";
-  // "<namespace>/<name>".
+  kind: "kubernetes" | "broker";
+  // "<namespace>/<name>", or the broker secret name.
   secret: string;
   // True before the gateway has read the Secret once.
   pending?: boolean;
@@ -115,6 +116,28 @@ export type CredentialSource = {
   fetched_at?: number;
   // Last read error, when the last read failed.
   error?: string;
+  // Broker status, for kind "broker".
+  broker?: BrokerStatus;
+};
+
+// BrokerStatus is the gateway cache status of one broker. Times are Unix
+// milliseconds. It never carries a credential value.
+export type BrokerStatus = {
+  name: string;
+  type: string;
+  // "<type>.<name>", for example "webhook_broker.agentcore".
+  ref: string;
+  // Grants held in the cache for this broker.
+  entries: number;
+  // Time of the last result per class: ok, denied, not_connected,
+  // pod_gone, unavailable.
+  last_result?: Record<string, number>;
+  last_error_at?: number;
+  last_error?: string;
+  // Slot name of the last grant that had no value for a slot.
+  last_missing_slot?: string;
+  // Set when the gateway cannot build the broker client.
+  client_error?: string;
 };
 
 // tailscaleConnect asks the gateway for the live tsnet login URL.
