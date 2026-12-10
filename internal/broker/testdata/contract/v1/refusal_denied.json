@@ -1,0 +1,5 @@
+{
+  "schema_version": 1,
+  "error": "denied",
+  "message": "profile omnigent-sandboxes may not use connector github-delegated"
+}
