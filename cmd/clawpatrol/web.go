@@ -2772,6 +2772,14 @@ type Event struct {
 	// so a replay reaches the same credential-pinned rules the gateway
 	// evaluated.
 	Credential string `json:"credential,omitempty"`
+
+	// CredentialSource is "broker" when a broker supplied the injected
+	// values. BrokerUser and BrokerRunID are the grant's subject and
+	// audit_id. BrokerCached reports a grant served from the cache.
+	CredentialSource string `json:"credential_source,omitempty"`
+	BrokerUser       string `json:"broker_user,omitempty"`
+	BrokerRunID      string `json:"broker_run_id,omitempty"`
+	BrokerCached     bool   `json:"broker_cached,omitempty"`
 }
 
 // eventPacket carries an event plus its marshaled JSON bytes. drain()
