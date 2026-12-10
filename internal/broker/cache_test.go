@@ -1,0 +1,418 @@
+package broker
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+type fakeClock struct {
+	mu sync.Mutex
+	t  time.Time
+}
+
+func (f *fakeClock) Now() time.Time {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.t
+}
+
+func (f *fakeClock) Advance(d time.Duration) {
+	f.mu.Lock()
+	f.t = f.t.Add(d)
+	f.mu.Unlock()
+}
+
+var (
+	key = Key{"b", "n", "pod1"}
+	set = Settings{MaxTTL: time.Hour, RefusalTTL: 5 * time.Second, RefreshAfter: 0.75}
+	bg  = context.Background()
+)
+
+func newTestCache() (*Cache, *fakeClock) {
+	fc := &fakeClock{t: time.Unix(1_700_000_000, 0)}
+	return NewCache(fc.Now), fc
+}
+
+func grantOf(v string, ttl time.Duration) Grant { return Grant{Value: []byte(v), TTL: ttl} }
+
+func okFetch(v string, ttl time.Duration, calls *atomic.Int32) Fetch {
+	return func(context.Context, bool) (Grant, error) {
+		calls.Add(1)
+		return grantOf(v, ttl), nil
+	}
+}
+
+func failFetch(err error, calls *atomic.Int32) Fetch {
+	return func(context.Context, bool) (Grant, error) {
+		calls.Add(1)
+		return Grant{}, err
+	}
+}
+
+func eventually(t *testing.T, cond func() bool) {
+	t.Helper()
+	for i := 0; i < 500; i++ {
+		if cond() {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatal("condition not met")
+}
+
+func TestHitAndMiss(t *testing.T) {
+	c, _ := newTestCache()
+	var n atomic.Int32
+	g, res, err := c.Get(bg, key, set, okFetch("v", time.Minute, &n))
+	if err != nil || res.Cached || string(g.Value) != "v" {
+		t.Fatal(g, res, err)
+	}
+	g, res, err = c.Get(bg, key, set, okFetch("w", time.Minute, &n))
+	if err != nil || !res.Cached || string(g.Value) != "v" || n.Load() != 1 {
+		t.Fatal(g, res, err, n.Load())
+	}
+	if c.Len("b") != 1 || c.Len("x") != 0 {
+		t.Fatal("Len")
+	}
+}
+
+func TestSingleFlight(t *testing.T) {
+	c, _ := newTestCache()
+	var n atomic.Int32
+	release := make(chan struct{})
+	f := func(context.Context, bool) (Grant, error) {
+		n.Add(1)
+		<-release
+		return grantOf("v", time.Minute), nil
+	}
+	var wg sync.WaitGroup
+	for i := 0; i < 20; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			g, _, err := c.Get(bg, key, set, f)
+			if err != nil || string(g.Value) != "v" {
+				t.Error(g, err)
+			}
+		}()
+	}
+	eventually(t, func() bool { return n.Load() == 1 })
+	time.Sleep(20 * time.Millisecond)
+	close(release)
+	wg.Wait()
+	if n.Load() != 1 {
+		t.Fatalf("fetches = %d", n.Load())
+	}
+}
+
+func TestWaiterCancelFetchContinues(t *testing.T) {
+	c, _ := newTestCache()
+	release := make(chan struct{})
+	var n atomic.Int32
+	f := func(context.Context, bool) (Grant, error) {
+		n.Add(1)
+		<-release
+		return grantOf("v", time.Minute), nil
+	}
+	ctx, cancel := context.WithCancel(bg)
+	errc := make(chan error, 1)
+	go func() { _, _, err := c.Get(ctx, key, set, f); errc <- err }()
+	eventually(t, func() bool { return n.Load() == 1 })
+	cancel()
+	err := <-errc
+	if !errors.Is(err, ErrUnavailable) || !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	close(release)
+	eventually(t, func() bool { return c.Len("b") == 1 })
+}
+
+func TestRefreshAfter(t *testing.T) {
+	c, fc := newTestCache()
+	var n atomic.Int32
+	_, _, _ = c.Get(bg, key, set, okFetch("v1", 100*time.Second, &n))
+	fc.Advance(74 * time.Second)
+	_, _, _ = c.Get(bg, key, set, okFetch("v2", 100*time.Second, &n))
+	if n.Load() != 1 {
+		t.Fatal("refreshed too early")
+	}
+	fc.Advance(2 * time.Second)
+	release := make(chan struct{})
+	var refreshes atomic.Int32
+	f := func(_ context.Context, refresh bool) (Grant, error) {
+		if !refresh {
+			t.Error("refresh flag not set")
+		}
+		refreshes.Add(1)
+		<-release
+		return grantOf("v2", 100*time.Second), nil
+	}
+	for i := 0; i < 5; i++ {
+		g, res, err := c.Get(bg, key, set, f)
+		if err != nil || !res.Cached || string(g.Value) != "v1" {
+			t.Fatal(g, res, err)
+		}
+	}
+	eventually(t, func() bool { return refreshes.Load() >= 1 })
+	time.Sleep(20 * time.Millisecond)
+	close(release)
+	if refreshes.Load() != 1 {
+		t.Fatalf("refreshes = %d", refreshes.Load())
+	}
+	eventually(t, func() bool {
+		g, _, _ := c.Get(bg, key, set, f)
+		return string(g.Value) == "v2"
+	})
+}
+
+func primeAndRefresh(t *testing.T, fetch Fetch) (*Cache, *fakeClock) {
+	t.Helper()
+	c, fc := newTestCache()
+	var n atomic.Int32
+	_, _, _ = c.Get(bg, key, set, okFetch("v1", 100*time.Second, &n))
+	fc.Advance(80 * time.Second)
+	var done atomic.Bool
+	wrapped := func(ctx context.Context, r bool) (Grant, error) {
+		defer done.Store(true)
+		return fetch(ctx, r)
+	}
+	_, _, _ = c.Get(bg, key, set, wrapped)
+	eventually(t, done.Load)
+	time.Sleep(20 * time.Millisecond)
+	return c, fc
+}
+
+func TestRefreshRefusalReplacesEntry(t *testing.T) {
+	var n atomic.Int32
+	c, _ := primeAndRefresh(t, failFetch(&Refusal{Code: CodeDenied, Message: "no"}, &n))
+	_, res, err := c.Get(bg, key, set, okFetch("x", time.Minute, &n))
+	var ref *Refusal
+	if !errors.As(err, &ref) || ref.Code != CodeDenied || !res.Cached {
+		t.Fatal(res, err)
+	}
+	if c.Len("b") != 0 {
+		t.Fatal("grant entry kept")
+	}
+}
+
+func TestRefreshUnavailableKeepsEntryUntilExpiry(t *testing.T) {
+	var n atomic.Int32
+	c, fc := primeAndRefresh(t, failFetch(fmt.Errorf("%w: x", ErrUnavailable), &n))
+	g, _, err := c.Get(bg, key, set, failFetch(ErrUnavailable, &n))
+	if err != nil || string(g.Value) != "v1" {
+		t.Fatal(g, err)
+	}
+	fc.Advance(21 * time.Second) // 101s since fetch
+	_, _, err = c.Get(bg, key, set, failFetch(fmt.Errorf("%w: down", ErrUnavailable), &n))
+	if !errors.Is(err, ErrUnavailable) {
+		t.Fatal(err)
+	}
+}
+
+func TestRefusalTTL(t *testing.T) {
+	c, fc := newTestCache()
+	var n atomic.Int32
+	ref := &Refusal{Code: CodeNotConnected, Message: "m"}
+	for i := 0; i < 2; i++ {
+		_, res, err := c.Get(bg, key, set, failFetch(ref, &n))
+		var r *Refusal
+		if !errors.As(err, &r) || r.Message != "m" || res.Cached != (i == 1) {
+			t.Fatal(res, err)
+		}
+	}
+	if n.Load() != 1 {
+		t.Fatal("refusal not cached")
+	}
+	fc.Advance(5 * time.Second)
+	_, _, _ = c.Get(bg, key, set, failFetch(ref, &n))
+	if n.Load() != 2 {
+		t.Fatal("refusal did not expire")
+	}
+}
+
+func TestRefusalTTLZeroNotStored(t *testing.T) {
+	c, _ := newTestCache()
+	var n atomic.Int32
+	s := set
+	s.RefusalTTL = 0
+	for i := 0; i < 3; i++ {
+		_, _, _ = c.Get(bg, key, s, failFetch(&Refusal{Code: CodeDenied}, &n))
+	}
+	if n.Load() != 3 {
+		t.Fatal(n.Load())
+	}
+}
+
+func TestUnavailableNotStored(t *testing.T) {
+	c, _ := newTestCache()
+	var n atomic.Int32
+	for i := 0; i < 3; i++ {
+		_, _, err := c.Get(bg, key, set, failFetch(fmt.Errorf("%w: x", ErrUnavailable), &n))
+		if !errors.Is(err, ErrUnavailable) {
+			t.Fatal(err)
+		}
+	}
+	if n.Load() != 3 {
+		t.Fatal(n.Load())
+	}
+}
+
+func TestPodGonePurges(t *testing.T) {
+	c, _ := newTestCache()
+	var n atomic.Int32
+	k2 := Key{"other", "n2", "pod1"}
+	k3 := Key{"b", "n", "pod2"}
+	for _, k := range []Key{key, k2, k3} {
+		_, _, _ = c.Get(bg, k, set, okFetch("v", time.Minute, &n))
+	}
+	k4 := Key{"b", "n4", "pod1"}
+	_, _, err := c.Get(bg, k4, set, failFetch(&Refusal{Code: CodePodGone}, &n))
+	var r *Refusal
+	if !errors.As(err, &r) {
+		t.Fatal(err)
+	}
+	if c.Len("b") != 1 || c.Len("other") != 0 { // only pod2 remains
+		t.Fatal(c.Len("b"), c.Len("other"))
+	}
+	if _, res, err := c.Get(bg, k4, set, nil); !res.Cached || err == nil {
+		t.Fatal("pod_gone refusal not stored")
+	}
+}
+
+func TestPurgePod(t *testing.T) {
+	c, _ := newTestCache()
+	var n atomic.Int32
+	_, _, _ = c.Get(bg, key, set, okFetch("v", time.Minute, &n))
+	_, _, _ = c.Get(bg, Key{"b", "n", "pod2"}, set, okFetch("v", time.Minute, &n))
+	c.PurgePod("pod1")
+	if c.Len("b") != 1 {
+		t.Fatal(c.Len("b"))
+	}
+}
+
+func TestDropBroker(t *testing.T) {
+	c, _ := newTestCache()
+	var n atomic.Int32
+	_, _, _ = c.Get(bg, key, set, okFetch("v", time.Minute, &n))
+	_, _, _ = c.Get(bg, Key{"keep", "n", "pod1"}, set, okFetch("v", time.Minute, &n))
+	c.DropBroker("b")
+	if c.Len("b") != 0 || c.Len("keep") != 1 {
+		t.Fatal("DropBroker")
+	}
+}
+
+func TestDropBrokerDiscardsInFlight(t *testing.T) {
+	c, _ := newTestCache()
+	started, release := make(chan struct{}), make(chan struct{})
+	f := func(context.Context, bool) (Grant, error) {
+		close(started)
+		<-release
+		return grantOf("v", time.Minute), nil
+	}
+	done := make(chan struct{})
+	go func() { _, _, _ = c.Get(bg, key, set, f); close(done) }()
+	<-started
+	c.DropBroker("b")
+	close(release)
+	<-done
+	if c.Len("b") != 0 {
+		t.Fatal("in-flight result stored after DropBroker")
+	}
+}
+
+func TestDropName(t *testing.T) {
+	c, _ := newTestCache()
+	var n atomic.Int32
+	_, _, _ = c.Get(bg, key, set, okFetch("v", time.Minute, &n))
+	_, _, _ = c.Get(bg, Key{"b", "n2", "pod1"}, set, okFetch("v", time.Minute, &n))
+	c.DropName("b", "n")
+	if c.Len("b") != 1 {
+		t.Fatal(c.Len("b"))
+	}
+	started, release := make(chan struct{}), make(chan struct{})
+	f := func(context.Context, bool) (Grant, error) {
+		close(started)
+		<-release
+		return grantOf("v", time.Minute), nil
+	}
+	done := make(chan struct{})
+	go func() { _, _, _ = c.Get(bg, key, set, f); close(done) }()
+	<-started
+	c.DropName("b", "n")
+	close(release)
+	<-done
+	if c.Len("b") != 1 {
+		t.Fatal("in-flight result stored after DropName")
+	}
+}
+
+func TestClampToMaxTTL(t *testing.T) {
+	c, fc := newTestCache()
+	var n atomic.Int32
+	s := set
+	s.MaxTTL = 10 * time.Second
+	s.RefreshAfter = 1
+	_, _, _ = c.Get(bg, key, s, okFetch("v", time.Hour, &n))
+	fc.Advance(9 * time.Second)
+	if _, res, _ := c.Get(bg, key, s, okFetch("v", time.Hour, &n)); !res.Cached {
+		t.Fatal("expired early")
+	}
+	fc.Advance(2 * time.Second)
+	if _, res, _ := c.Get(bg, key, s, okFetch("v", time.Hour, &n)); res.Cached || n.Load() != 2 {
+		t.Fatal("not clamped")
+	}
+}
+
+func TestSweep(t *testing.T) {
+	c, fc := newTestCache()
+	var n atomic.Int32
+	_, _, _ = c.Get(bg, key, set, okFetch("v", 10*time.Second, &n))
+	_, _, _ = c.Get(bg, Key{"b", "long", "pod1"}, set, okFetch("v", time.Minute, &n))
+	_, _, _ = c.Get(bg, Key{"b", "ref", "pod1"}, set, failFetch(&Refusal{Code: CodeDenied}, &n))
+	fc.Advance(11 * time.Second)
+	c.Sweep()
+	c.mu.Lock()
+	left := len(c.entries)
+	c.mu.Unlock()
+	if left != 1 || c.Len("b") != 1 {
+		t.Fatal(left)
+	}
+}
+
+func TestRunStops(t *testing.T) {
+	c, _ := newTestCache()
+	ctx, cancel := context.WithCancel(bg)
+	done := make(chan struct{})
+	go func() { c.Run(ctx, time.Millisecond); close(done) }()
+	time.Sleep(10 * time.Millisecond)
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("Run did not stop")
+	}
+}
+
+func TestSettingsChangeAppliesOnRead(t *testing.T) {
+	c, fc := newTestCache()
+	var n atomic.Int32
+	_, _, _ = c.Get(bg, key, set, okFetch("v", time.Hour, &n))
+	fc.Advance(30 * time.Second)
+	short := set
+	short.MaxTTL = 20 * time.Second
+	if _, res, _ := c.Get(bg, key, short, okFetch("w", time.Hour, &n)); res.Cached || n.Load() != 2 {
+		t.Fatal("shorter MaxTTL not applied")
+	}
+	// A longer MaxTTL keeps the entry valid on read.
+	long := set
+	long.MaxTTL = 2 * time.Hour
+	fc.Advance(time.Minute)
+	if _, res, _ := c.Get(bg, key, long, okFetch("w", time.Hour, &n)); !res.Cached {
+		t.Fatal("entry lost")
+	}
+}
