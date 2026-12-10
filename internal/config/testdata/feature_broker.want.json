@@ -1,0 +1,130 @@
+{
+  "gateway": {
+    "public_url": "https://gw.example.test",
+    "state_dir": "/opt/clawpatrol",
+    "wireguard": {
+      "subnet_cidr": "10.55.0.0/24"
+    }
+  },
+  "policy": {
+    "brokers": {
+      "agentcore": {
+        "body": {
+          "URL": "https://agent-connect-grant.agent-connect-grant.svc:8443/v1/grant/clawpatrol",
+          "TokenFile": "/var/run/secrets/clawpatrol/broker/token",
+          "CAFile": "/etc/clawpatrol/broker-ca/ca.crt",
+          "AllowInsecure": false,
+          "Timeout": "5s",
+          "MaxCacheTTL": "60s",
+          "RefusalCacheTTL": "5s",
+          "RefreshAfter": 0.75
+        },
+        "type": "webhook_broker"
+      },
+      "defaults": {
+        "body": {
+          "URL": "https://broker.example.test/v1/grant",
+          "TokenFile": "/var/run/secrets/clawpatrol/broker/token",
+          "CAFile": "",
+          "AllowInsecure": false,
+          "Timeout": "5s",
+          "MaxCacheTTL": "60s",
+          "RefusalCacheTTL": "5s",
+          "RefreshAfter": 0.75
+        },
+        "type": "webhook_broker"
+      },
+      "local": {
+        "body": {
+          "URL": "http://127.0.0.1:8080/grant",
+          "TokenFile": "/var/run/secrets/clawpatrol/broker/token",
+          "CAFile": "",
+          "AllowInsecure": true,
+          "Timeout": "1s",
+          "MaxCacheTTL": "3600s",
+          "RefusalCacheTTL": "0s",
+          "RefreshAfter": 0.5
+        },
+        "type": "webhook_broker"
+      }
+    },
+    "credentials": {
+      "datadog": {
+        "body": {
+          "IdempotencyKey": false
+        },
+        "endpoints": [
+          "datadog"
+        ],
+        "secret": {
+          "source": "broker",
+          "name": "datadog-api",
+          "via": "defaults"
+        },
+        "type": "bearer_token"
+      },
+      "internal": {
+        "body": {
+          "Header": "X-Api-Key",
+          "Prefix": ""
+        },
+        "endpoint": "internal",
+        "secret": {
+          "source": "broker",
+          "name": "github-delegated",
+          "via": "local"
+        },
+        "type": "header_token"
+      },
+      "owner-github": {
+        "body": {},
+        "endpoint": "github",
+        "secret": {
+          "source": "broker",
+          "name": "github-delegated",
+          "via": "agentcore"
+        },
+        "type": "github_oauth"
+      }
+    },
+    "endpoints": {
+      "datadog": {
+        "body": {
+          "Hosts": [
+            "api.datadoghq.com"
+          ]
+        },
+        "family": "http",
+        "type": "https"
+      },
+      "github": {
+        "body": {
+          "Hosts": [
+            "api.github.com",
+            "github.com"
+          ]
+        },
+        "family": "http",
+        "type": "https"
+      },
+      "internal": {
+        "body": {
+          "Hosts": [
+            "internal.example.test"
+          ]
+        },
+        "family": "http",
+        "type": "https"
+      }
+    },
+    "profiles": {
+      "omnigent-sandboxes": {
+        "credentials": [
+          "owner-github",
+          "datadog",
+          "internal"
+        ]
+      }
+    }
+  }
+}

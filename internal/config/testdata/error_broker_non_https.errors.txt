@@ -1,0 +1,1 @@
+error: error_broker_non_https.hcl:22:1: Invalid secret block on credential "kube" — Endpoint "cluster" has type "kubernetes". A brokered credential binds only endpoints of type "https".

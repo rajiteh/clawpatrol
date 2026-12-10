@@ -1,0 +1,7 @@
+error: error_broker_attrs.hcl:14:1: Invalid url on broker "plain-http" — URL must be an absolute HTTPS URL. Set allow_insecure = true to use http in tests
+error: error_broker_attrs.hcl:18:1: Invalid url on broker "query" — URL must not contain user info, a query, or a fragment
+error: error_broker_attrs.hcl:22:1: Invalid timeout on broker "ranges" — timeout = "31s" must be from 1s to 30s.
+error: error_broker_attrs.hcl:22:1: Invalid max_cache_ttl on broker "ranges" — max_cache_ttl = "0s" must be from 1s to 1h0m0s.
+error: error_broker_attrs.hcl:22:1: Invalid refusal_cache_ttl on broker "ranges" — refusal_cache_ttl = "61s" must be from 0s to 1m0s.
+error: error_broker_attrs.hcl:22:1: Invalid refresh_after on broker "ranges" — refresh_after = 0.99 must be from 0.5 to 0.95.
+error: error_broker_attrs.hcl:30:1: Invalid timeout on broker "bad-duration" — timeout = "soon" is not a duration.
