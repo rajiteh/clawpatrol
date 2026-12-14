@@ -66,6 +66,9 @@ func dumpSettings(s *GatewaySettings) map[string]any {
 			out["limits"] = bl
 		}
 	}
+	if s.OIDC != nil {
+		out["oidc"] = dumpOIDC(s.OIDC)
+	}
 	if s.WireGuard != nil {
 		out["wireguard"] = dumpWireGuard(s.WireGuard)
 	}
