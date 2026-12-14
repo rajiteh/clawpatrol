@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -12,6 +13,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/denoland/clawpatrol/internal/broker"
@@ -60,6 +62,7 @@ type brokerState struct {
 	settings  broker.Settings
 	client    brokerGranter
 	clientErr string // why the client could not be built, empty when ok
+	epoch     uint64 // cache key epoch; see broker.Key
 }
 
 // brokeredCredential is the broker binding of one credential.
@@ -107,6 +110,7 @@ type brokerSource struct {
 	brokers map[string]*brokerState
 	creds   map[string]brokeredCredential
 	stats   map[string]*brokerStats
+	epochs  atomic.Uint64
 }
 
 func newBrokerSource(identity func(ip string) (peerIdentity, bool)) *brokerSource {
@@ -183,6 +187,14 @@ func (s *brokerSource) SetPolicy(policy *config.CompiledPolicy) {
 	var retired []brokerGranter
 	for name, next := range nextBrokers {
 		prev := prevBrokers[name]
+		// The epoch is part of every cache key of this broker. It changes
+		// when the identity changes, so a grant call that started from the
+		// old state stores under a key that new requests do not read.
+		if prev != nil && prev.ident == next.ident {
+			next.epoch = prev.epoch
+		} else {
+			next.epoch = s.epochs.Add(1)
+		}
 		// Same identity and timeout: keep the client and its entries.
 		if prev != nil && prev.ident == next.ident && prev.timeout == next.timeout && prev.client != nil {
 			next.client = prev.client
@@ -342,7 +354,7 @@ func (s *brokerSource) Secret(ctx context.Context, pip, profile string, cred *co
 	// The key has the subject key, not the peer IP: an IP that a new
 	// subject reuses never reads the grant of the old one. It also has
 	// the profile, which an operator can change from the dashboard.
-	key := broker.Key{Broker: st.name, Name: bc.Name, SubjectKey: id.SubjectKey, Profile: profile}
+	key := broker.Key{Broker: st.name, Name: bc.Name, SubjectKey: id.SubjectKey, Profile: profile, Epoch: st.epoch}
 	grant, res, err := s.cache.Get(ctx, key, st.settings, fetch)
 	if err != nil {
 		// A refusal keeps its class and message for the refusal body. Any
@@ -361,7 +373,9 @@ func (s *brokerSource) Secret(ctx context.Context, pip, profile string, cred *co
 		s.noteMissingSlot(st.name, credName, bc.Name, *missing)
 		return runtime.Secret{}, brokerResult{Class: brokerClassUnavailable, Cached: res.Cached}
 	}
-	sec := runtime.Secret{Kind: config.SecretSourceBroker, Bytes: grant.Value, Extras: grant.Extras}
+	// Copy the value: the cached grant is shared by every request of the
+	// subject, and a plugin may change the bytes it gets.
+	sec := runtime.Secret{Kind: config.SecretSourceBroker, Bytes: bytes.Clone(grant.Value), Extras: grant.Extras}
 	return sec, brokerResult{Class: brokerClassOK, Subject: grant.Subject, AuditID: grant.AuditID, Cached: res.Cached}
 }
 
