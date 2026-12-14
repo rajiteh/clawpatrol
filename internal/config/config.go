@@ -1572,6 +1572,7 @@ func decodePolicyBlocks(p *Policy, table *SymbolTable, evalCtx *hcl.EvalContext,
 	diags = append(diags, validateCredentialBindings(p)...)
 	diags = append(diags, validateCredentialSecretRefs(p)...)
 	diags = append(diags, validateProfileBrokeredCredentials(p)...)
+	diags = append(diags, validateBrokeredSecretSlots(p)...)
 	diags = append(diags, validateProfileDisambiguators(p, table)...)
 
 	_ = configDir // file-include resolution will use this in a follow-up

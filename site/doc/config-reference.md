@@ -259,7 +259,7 @@ credential "mtls_credential" "corp-mtls" {
 
 ### `secret "broker" { ... }` (`github_oauth`, `bearer_token`, `header_token`)
 
-Gets the credential's slot values from a `broker` block for each request, for the enrolled workload that sent the request. The broker returns `value` for the unnamed slot and `extras` keys for named slots. If the broker refuses or fails, the request fails with `403` or `502` and the placeholder is never forwarded. Valid only on HTTPS endpoints. A profile can bind at most one brokered credential for each endpoint.
+Gets the credential's slot values from a `broker` block for each request, for the enrolled workload that sent the request. The broker returns `value` for the unnamed slot and `extras` keys for named slots. If the broker refuses or fails, the request fails with `403` or `502` and the placeholder is never forwarded. Valid only on HTTPS endpoints. A profile can bind at most one brokered credential for each endpoint. Credentials that read the same `name` through the same `via` must declare the same slots.
 
 | Attribute | Type | Required | Description |
 |-----------|------|----------|-------------|

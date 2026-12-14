@@ -29,6 +29,7 @@ func TestStatusListReportsBrokerSource(t *testing.T) {
 		t.Fatalf("status = %d, want 200", status)
 	}
 	h.g.brokers.noteMissingSlot("fake", "owner", "conn", "")
+	h.g.brokers.cache.Sweep()
 
 	w := &webMux{g: h.g}
 	rows := w.statusList(httptest.NewRequest(http.MethodGet, "/api/status", nil))
@@ -44,7 +45,7 @@ func TestStatusListReportsBrokerSource(t *testing.T) {
 		t.Fatalf("source = %+v", src)
 	}
 	b := src.Broker
-	if b.Ref != "webhook_broker.fake" || b.Entries != 1 || b.LastResult["ok"] == 0 || b.LastMissingSlot != "value" {
+	if b.Ref != "webhook_broker.fake" || b.Entries != 1 || b.EntriesAt == 0 || b.LastResult["ok"] == 0 || b.LastMissingSlot != "value" {
 		t.Fatalf("broker status = %+v", b)
 	}
 	raw, _ := json.Marshal(rows)
@@ -121,5 +122,14 @@ func TestBrokeredCredentialRejectsOAuthStart(t *testing.T) {
 	w.apiOAuthStart(rr, httptest.NewRequest(http.MethodPost, "/api/oauth/start?id=gh", nil))
 	if rr.Code != http.StatusConflict {
 		t.Fatalf("oauth start: status = %d, body = %s", rr.Code, rr.Body.String())
+	}
+
+	// A flow started before the credential became brokered cannot finish.
+	w.sessions = map[string]*oauthSession{"st": {id: "gh"}}
+	rr = httptest.NewRecorder()
+	w.apiOAuthExchange(rr, httptest.NewRequest(http.MethodPost, "/api/oauth/exchange",
+		strings.NewReader(`{"state":"st","code":"c"}`)))
+	if rr.Code != http.StatusConflict {
+		t.Fatalf("oauth exchange: status = %d, body = %s", rr.Code, rr.Body.String())
 	}
 }

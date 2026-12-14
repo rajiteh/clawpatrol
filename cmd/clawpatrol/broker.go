@@ -603,10 +603,17 @@ func (g *Gateway) injectionSecret(cred *config.Entity, brokerSec *runtime.Secret
 // brokerStatusView is the dashboard view of one broker. Times are Unix
 // milliseconds. It never carries a credential value.
 type brokerStatusView struct {
-	Name            string           `json:"name"`
-	Type            string           `json:"type"`
-	Ref             string           `json:"ref"`
+	Name string `json:"name"`
+	Type string `json:"type"`
+	Ref  string `json:"ref"`
+	// Entries is the number of grants (not refusals) that the cache held
+	// for this broker at the last sweep. The sweep runs every
+	// brokerSweepInterval (30 s) and once at start; it removes expired
+	// entries and then counts the rest, so the number is never live and
+	// can be up to one interval old. EntriesAt is the Unix ms time of
+	// that sweep, and is absent before the first one.
 	Entries         int              `json:"entries"`
+	EntriesAt       int64            `json:"entries_at,omitempty"`
 	LastResult      map[string]int64 `json:"last_result,omitempty"`
 	LastErrorAt     int64            `json:"last_error_at,omitempty"`
 	LastError       string           `json:"last_error,omitempty"`
@@ -649,7 +656,11 @@ func (s *brokerSource) Status(policy *config.CompiledPolicy, credential string) 
 		v.LastMissingSlot = st.LastMissingSlot
 	}
 	s.mu.RUnlock()
-	v.Entries = s.cache.Len(bc.Via)
+	var at time.Time
+	v.Entries, at = s.cache.Held(bc.Via)
+	if !at.IsZero() {
+		v.EntriesAt = at.UnixMilli()
+	}
 	return v, true
 }
 
