@@ -2,89 +2,46 @@ package main
 
 import (
 	"encoding/json"
-	"net/netip"
-	"sync"
+	"maps"
 )
 
-// podIdentity is the enrollment record of a Kubernetes peer that the
-// request path needs. It comes from the gateway's own TokenReview at
-// registration, never from the agent's request.
-type podIdentity struct {
-	UID, Namespace, Name, Profile, SubjectKey string
+// peerIdentity is what enrollment recorded for an enrolled peer. The
+// authorizer verified it at registration. It never comes from the
+// requests that the workload sends through the tunnel, so the workload
+// cannot claim another identity. The Metadata keys depend on the
+// authorizer type.
+//
+// The onboard registry holds it by peer IP, next to the peer's profile,
+// and ForgetIP removes both when the peer goes. A request carries only
+// its source IP, and WireGuard accepts a source IP only from the peer
+// key that holds it, so the IP names one peer while that peer holds it.
+type peerIdentity struct {
+	AuthorizerType string
+	AuthorizerName string
+	SubjectKey     string
+	Metadata       map[string]string
 }
 
-// podIdentityIndex maps an enrolled peer IP to its pod. The lock is a
-// leaf lock: code that holds it never takes enrollmentMu.
-type podIdentityIndex struct {
-	mu   sync.RWMutex
-	byIP map[netip.Addr]podIdentity
-}
-
-func newPodIdentityIndex() *podIdentityIndex {
-	return &podIdentityIndex{byIP: map[netip.Addr]podIdentity{}}
-}
-
-func parsePeerAddr(ip string) (netip.Addr, bool) {
-	a, err := netip.ParseAddr(ip)
-	if err != nil {
-		return netip.Addr{}, false
-	}
-	return a.Unmap(), true
-}
-
-// Set records the pod for ip. An identity without a UID is ignored.
-func (x *podIdentityIndex) Set(ip string, id podIdentity) {
-	a, ok := parsePeerAddr(ip)
-	if x == nil || !ok || id.UID == "" {
-		return
-	}
-	x.mu.Lock()
-	x.byIP[a] = id
-	x.mu.Unlock()
-}
-
-// Get returns the pod for ip.
-func (x *podIdentityIndex) Get(ip string) (podIdentity, bool) {
-	a, ok := parsePeerAddr(ip)
-	if x == nil || !ok {
-		return podIdentity{}, false
-	}
-	x.mu.RLock()
-	defer x.mu.RUnlock()
-	id, ok := x.byIP[a]
-	return id, ok
-}
-
-// Delete removes ip and returns the pod it held.
-func (x *podIdentityIndex) Delete(ip string) (podIdentity, bool) {
-	a, ok := parsePeerAddr(ip)
-	if x == nil || !ok {
-		return podIdentity{}, false
-	}
-	x.mu.Lock()
-	defer x.mu.Unlock()
-	id, ok := x.byIP[a]
-	delete(x.byIP, a)
-	return id, ok
-}
-
-// podIdentityFromMetadata builds the identity from the enrollment
-// metadata that the kubernetes_token_review authorizer writes.
-func podIdentityFromMetadata(meta map[string]string, profile, subject string) podIdentity {
-	return podIdentity{
-		UID:        meta["pod_uid"],
-		Namespace:  meta["pod_namespace"],
-		Name:       meta["pod_name"],
-		Profile:    profile,
-		SubjectKey: subject,
+// peerIdentityFromEnrollment builds the identity at registration.
+func peerIdentityFromEnrollment(a enrollmentAuthorizer, id enrollmentIdentity) peerIdentity {
+	return peerIdentity{
+		AuthorizerType: a.Type(),
+		AuthorizerName: a.Name(),
+		SubjectKey:     id.SubjectKey,
+		Metadata:       maps.Clone(id.Metadata),
 	}
 }
 
-// podIdentityFromPeer reads the identity from a wg_peers enrollment row.
-func podIdentityFromPeer(p enrolledPeer) podIdentity {
+// peerIdentityFromPeer reads the identity from a wg_peers enrollment row.
+func peerIdentityFromPeer(p enrolledPeer) peerIdentity {
 	var meta map[string]string
 	if p.MetadataJSON != "" {
 		_ = json.Unmarshal([]byte(p.MetadataJSON), &meta)
 	}
-	return podIdentityFromMetadata(meta, p.Profile, p.SubjectKey)
+	return peerIdentity{
+		AuthorizerType: p.AuthorizerType,
+		AuthorizerName: p.AuthorizerName,
+		SubjectKey:     p.SubjectKey,
+		Metadata:       meta,
+	}
 }

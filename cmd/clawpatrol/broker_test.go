@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -24,9 +25,10 @@ import (
 )
 
 const (
-	brokerTestPeerIP = "10.55.0.7"
-	brokerTestPodUID = "6f1c2a9e-1b7d-4c55-9d0e-2f7a8b3c4d5e"
-	brokerTestToken  = "ghu_brokered_real_value"
+	brokerTestPeerIP  = "10.55.0.7"
+	brokerTestPodUID  = "6f1c2a9e-1b7d-4c55-9d0e-2f7a8b3c4d5e"
+	brokerTestSubject = "kubernetes:sandboxes:" + brokerTestPodUID
+	brokerTestToken   = "ghu_brokered_real_value"
 )
 
 // fakeGranter answers grant calls with a fixed function.
@@ -129,8 +131,8 @@ func newBrokerHarness(t *testing.T, fn func(broker.Request) (broker.Grant, error
 	g.cfg.Store(gw)
 	g.policy.Store(policy)
 	g.transports.Store(ep, tr)
-	g.podIndex = newPodIdentityIndex()
-	g.brokers = newBrokerSource(g.podIndex)
+	g.onboard = newOnboardRegistry()
+	g.brokers = newBrokerSource(g.onboard.PeerIdentityForIP)
 	g.brokers.newClient = func(broker.ClientConfig) (brokerGranter, error) { return h.granter, nil }
 	g.brokers.SetPolicy(policy)
 	h.g = g
@@ -138,9 +140,16 @@ func newBrokerHarness(t *testing.T, fn func(broker.Request) (broker.Grant, error
 }
 
 func (h *brokerHarness) enroll() {
-	h.g.podIndex.Set(brokerTestPeerIP, podIdentity{
-		UID: brokerTestPodUID, Namespace: "sandboxes", Name: "sbx-7k2p9-0", Profile: "default",
-	})
+	h.g.onboard.AssignProfile(brokerTestPeerIP, "default")
+	h.g.onboard.SetPeerIdentity(brokerTestPeerIP, brokerTestIdentity())
+}
+
+func brokerTestIdentity() peerIdentity {
+	return peerIdentity{
+		AuthorizerType: "kubernetes_token_review", AuthorizerName: "agents",
+		SubjectKey: brokerTestSubject,
+		Metadata:   map[string]string{"pod_uid": brokerTestPodUID, "pod_namespace": "sandboxes", "pod_name": "sbx-7k2p9-0"},
+	}
 }
 
 // do sends one request with the placeholder and returns the response
@@ -205,9 +214,12 @@ func TestBrokeredCredentialSwapsPlaceholder(t *testing.T) {
 	h.granter.mu.Lock()
 	last := h.granter.last
 	h.granter.mu.Unlock()
-	want := broker.Request{Broker: "fake", Name: "conn", PodUID: brokerTestPodUID, PodNamespace: "sandboxes",
-		PodName: "sbx-7k2p9-0", Profile: "default", Credential: "owner"}
-	if last != want {
+	id := brokerTestIdentity()
+	want := broker.Request{Broker: "fake", Name: "conn", Credential: "owner", Peer: broker.PeerIdentity{
+		Authorizer: broker.Authorizer{Type: id.AuthorizerType, Name: id.AuthorizerName},
+		SubjectKey: id.SubjectKey, Profile: "default", Metadata: id.Metadata,
+	}}
+	if !reflect.DeepEqual(last, want) {
 		t.Fatalf("grant request = %+v, want %+v", last, want)
 	}
 	if ev.CredentialSource != "broker" || ev.BrokerUser != "user@example.com" || ev.BrokerRunID != "run-1" || ev.BrokerCached {
@@ -249,10 +261,10 @@ func TestBrokeredCredentialFailsClosed(t *testing.T) {
 			wantReason: "broker:not_connected",
 		},
 		{
-			name: "pod_gone", enrolled: true,
-			err:        &broker.Refusal{Code: broker.CodePodGone, Message: "pod is gone"},
-			wantStatus: 403, wantBody: "clawpatrol: credential owner refused (pod_gone)",
-			wantReason: "broker:pod_gone",
+			name: "peer_gone", enrolled: true,
+			err:        &broker.Refusal{Code: broker.CodePeerGone, Message: "pod is gone"},
+			wantStatus: 403, wantBody: "clawpatrol: credential owner refused (peer_gone)",
+			wantReason: "broker:peer_gone",
 		},
 		{
 			name: "unavailable", enrolled: true,
@@ -294,6 +306,13 @@ func TestBrokeredCredentialFailsClosed(t *testing.T) {
 			}
 			if ev.Reason != tc.wantReason || ev.Action != wantAction || ev.Status != fmt.Sprint(tc.wantStatus) {
 				t.Fatalf("event = %s %s %s", ev.Status, ev.Action, ev.Reason)
+			}
+			// The refused request keeps its capture, with the placeholder only.
+			if len(ev.ReqHeaders) == 0 {
+				t.Fatal("refused request has no request capture")
+			}
+			if raw, _ := json.Marshal(ev); bytes.Contains(raw, []byte(brokerTestToken)) {
+				t.Fatalf("refused request event contains the brokered value: %s", raw)
 			}
 			if !tc.enrolled && h.granter.calls.Load() != 0 {
 				t.Fatal("a peer that is not enrolled caused a grant call")
@@ -352,7 +371,7 @@ func TestBrokerMissingSlotLogsSlotName(t *testing.T) {
 		return broker.Grant{Extras: map[string]string{"other": brokerTestToken}, TTL: time.Minute}, nil
 	})
 	h.enroll()
-	_, res := h.g.brokers.Secret(context.Background(), brokerTestPeerIP, h.policy.Credentials["owner"], "")
+	_, res := h.g.brokers.Secret(context.Background(), brokerTestPeerIP, "default", h.policy.Credentials["owner"], "")
 	if res.Class != brokerClassUnavailable {
 		t.Fatalf("class = %q, want unavailable", res.Class)
 	}
@@ -378,7 +397,7 @@ func TestBrokerSetPolicyDropsEntries(t *testing.T) {
 	})
 	h.enroll()
 	cred := h.policy.Credentials["owner"]
-	if _, res := h.g.brokers.Secret(context.Background(), brokerTestPeerIP, cred, ""); res.refused() {
+	if _, res := h.g.brokers.Secret(context.Background(), brokerTestPeerIP, "default", cred, ""); res.refused() {
 		t.Fatalf("grant refused: %+v", res)
 	}
 	// Same policy: entries stay.
@@ -401,10 +420,9 @@ func TestBrokerSetPolicyDropsEntries(t *testing.T) {
 	}
 }
 
-func TestBrokerPurgePodOnCleanup(t *testing.T) {
+func TestBrokerPurgeSubjectOnCleanup(t *testing.T) {
 	g := newEnrollmentTestGateway(t)
-	g.podIndex = newPodIdentityIndex()
-	g.brokers = newBrokerSource(g.podIndex)
+	g.brokers = newBrokerSource(g.onboard.PeerIdentityForIP)
 	const ip = "10.55.0.23"
 	seedEnrolledPeer(t, g, ip, keyA, "kubernetes:agents:uid-1", "kubernetes:agents:agent-1")
 	meta := `{"pod_uid":"uid-1","pod_namespace":"agents","pod_name":"agent-1"}`
@@ -416,8 +434,10 @@ func TestBrokerPurgePodOnCleanup(t *testing.T) {
 	if _, err := g.reconcileEnrolledPeers(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	id, ok := g.podIndex.Get(ip)
-	if !ok || id.UID != "uid-1" || id.Namespace != "agents" || id.Name != "agent-1" || id.Profile != "default" {
+	id, ok := g.onboard.PeerIdentityForIP(ip)
+	if !ok || id.SubjectKey != "kubernetes:agents:uid-1" || id.Metadata["pod_uid"] != "uid-1" ||
+		id.Metadata["pod_name"] != "agent-1" ||
+		id.AuthorizerType != enrollmentAuthorizerKubernetesTokenRev || id.AuthorizerName != "agents" {
 		t.Fatalf("index after reconcile = %+v, %t", id, ok)
 	}
 
@@ -425,7 +445,7 @@ func TestBrokerPurgePodOnCleanup(t *testing.T) {
 		return broker.Grant{Value: []byte("v"), TTL: time.Minute}, nil
 	}
 	settings := broker.Settings{MaxTTL: time.Minute, RefusalTTL: 5 * time.Second, RefreshAfter: 0.75}
-	if _, _, err := g.brokers.cache.Get(context.Background(), broker.Key{Broker: "b", Name: "n", PodUID: "uid-1"}, settings, fetch); err != nil {
+	if _, _, err := g.brokers.cache.Get(context.Background(), broker.Key{Broker: "b", Name: "n", SubjectKey: "kubernetes:agents:uid-1"}, settings, fetch); err != nil {
 		t.Fatal(err)
 	}
 
@@ -435,11 +455,11 @@ func TestBrokerPurgePodOnCleanup(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := g.podIndex.Get(ip); ok {
-		t.Fatal("cleanup left the pod in the index")
+	if _, ok := g.onboard.PeerIdentityForIP(ip); ok {
+		t.Fatal("cleanup left the peer in the index")
 	}
 	if n := g.brokers.cache.Len("b"); n != 0 {
-		t.Fatalf("cleanup left %d cache entries for the pod", n)
+		t.Fatalf("cleanup left %d cache entries for the subject", n)
 	}
 }
 
@@ -449,8 +469,7 @@ func TestBrokerIndexFollowsRegistration(t *testing.T) {
 	g := newEnrollmentTestGateway(t)
 	g.cfg.Store(enabledEnrollmentCfg())
 	g.policy.Store(enabledEnrollmentPolicy(t))
-	g.podIndex = newPodIdentityIndex()
-	g.brokers = newBrokerSource(g.podIndex)
+	g.brokers = newBrokerSource(g.onboard.PeerIdentityForIP)
 	startEnrollmentTestWGServer(t, g)
 
 	register := func(uid, name, pub string) enrollmentRegisterResponse {
@@ -475,25 +494,25 @@ func TestBrokerIndexFollowsRegistration(t *testing.T) {
 			return broker.Grant{Value: []byte("v"), TTL: time.Minute}, nil
 		}
 		s := broker.Settings{MaxTTL: time.Minute, RefreshAfter: 0.75}
-		if _, _, err := g.brokers.cache.Get(context.Background(), broker.Key{Broker: "b", Name: "n", PodUID: uid}, s, fetch); err != nil {
+		if _, _, err := g.brokers.cache.Get(context.Background(), broker.Key{Broker: "b", Name: "n", SubjectKey: "kubernetes:agents:" + uid}, s, fetch); err != nil {
 			t.Fatal(err)
 		}
 	}
 
 	// Register, then re-register the same subject with a new key.
 	first := register("uid-1", "agent-1", keyA)
-	if id, ok := g.podIndex.Get(first.PeerIP); !ok || id.UID != "uid-1" {
+	if id, ok := g.onboard.PeerIdentityForIP(first.PeerIP); !ok || id.SubjectKey != "kubernetes:agents:uid-1" {
 		t.Fatalf("index after register = %+v %t", id, ok)
 	}
 	again := register("uid-1", "agent-1", keyB)
-	if id, ok := g.podIndex.Get(again.PeerIP); !ok || id.UID != "uid-1" {
+	if id, ok := g.onboard.PeerIdentityForIP(again.PeerIP); !ok || id.SubjectKey != "kubernetes:agents:uid-1" {
 		t.Fatalf("index after same-subject register = %+v %t", id, ok)
 	}
 
 	// Replacement takeover cleans up the old instance.
 	hold("uid-1")
 	fresh := register("uid-2", "agent-1", keyA)
-	if _, ok := g.podIndex.Get(again.PeerIP); ok && again.PeerIP != fresh.PeerIP {
+	if _, ok := g.onboard.PeerIdentityForIP(again.PeerIP); ok && again.PeerIP != fresh.PeerIP {
 		t.Fatal("takeover left the old pod in the index")
 	}
 	if g.brokers.cache.Len("b") != 0 {
@@ -510,16 +529,95 @@ func TestBrokerIndexFollowsRegistration(t *testing.T) {
 	if rec.Code != http.StatusNoContent {
 		t.Fatalf("delete = %d", rec.Code)
 	}
-	if _, ok := g.podIndex.Get(fresh.PeerIP); ok || g.brokers.cache.Len("b") != 0 {
+	if _, ok := g.onboard.PeerIdentityForIP(fresh.PeerIP); ok || g.brokers.cache.Len("b") != 0 {
 		t.Fatal("delete left the pod in the index or the cache")
 	}
+
+	// Dashboard device delete removes the WireGuard peer outside the
+	// enrollment code. The IP can then go to a peer that did not enroll,
+	// so the identity must go with it. The grants stay until they expire,
+	// but no peer can reach them: the cache key needs the identity.
+	deleted := register("uid-4", "agent-4", keyA)
+	hold("uid-4")
+	rec = httptest.NewRecorder()
+	w.apiAgentDelete(rec, httptest.NewRequest(http.MethodPost, "/api/agents/delete?ip="+deleted.PeerIP, nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("agent delete = %d", rec.Code)
+	}
+	if _, ok := g.onboard.PeerIdentityForIP(deleted.PeerIP); ok {
+		t.Fatal("device delete left the peer identity")
+	}
+	g.brokers.PurgeSubject("kubernetes:agents:uid-4")
 
 	// Liveness reaper.
 	reaped := register("uid-3", "agent-3", keyB)
 	hold("uid-3")
 	backdateEnrolledPeer(g, keyB)
 	g.reapStaleEnrolledPeers(context.Background())
-	if _, ok := g.podIndex.Get(reaped.PeerIP); ok || g.brokers.cache.Len("b") != 0 {
+	if _, ok := g.onboard.PeerIdentityForIP(reaped.PeerIP); ok || g.brokers.cache.Len("b") != 0 {
 		t.Fatal("reaper left the pod in the index or the cache")
+	}
+}
+
+// The broker gets the profile that the request path resolved, and a
+// grant made for one profile is not reused for another.
+func TestBrokerProfileIsPartOfTheGrant(t *testing.T) {
+	h := newBrokerHarness(t, func(broker.Request) (broker.Grant, error) {
+		return broker.Grant{Value: []byte(brokerTestToken), TTL: time.Minute}, nil
+	})
+	h.enroll()
+	cred := h.policy.Credentials["owner"]
+	for _, profile := range []string{"default", "default", "other"} {
+		if _, res := h.g.brokers.Secret(context.Background(), brokerTestPeerIP, profile, cred, ""); res.refused() {
+			t.Fatalf("profile %s: %+v", profile, res)
+		}
+	}
+	h.granter.mu.Lock()
+	last := h.granter.last
+	h.granter.mu.Unlock()
+	if n := h.granter.calls.Load(); n != 2 {
+		t.Fatalf("grant calls = %d, want 2 (one per profile)", n)
+	}
+	if last.Peer.Profile != "other" {
+		t.Fatalf("last grant request profile = %q, want other", last.Peer.Profile)
+	}
+}
+
+// Every field that the contract marks as required is non-empty, or the
+// gateway does not call the broker.
+func TestBrokerRequiresCompleteIdentity(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		edit func(*peerIdentity)
+	}{
+		{"no authorizer type", func(id *peerIdentity) { id.AuthorizerType = "" }},
+		{"no authorizer name", func(id *peerIdentity) { id.AuthorizerName = "" }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newBrokerHarness(t, func(broker.Request) (broker.Grant, error) {
+				return broker.Grant{Value: []byte(brokerTestToken), TTL: time.Minute}, nil
+			})
+			id := brokerTestIdentity()
+			tc.edit(&id)
+			h.g.onboard.SetPeerIdentity(brokerTestPeerIP, id)
+			_, res := h.g.brokers.Secret(context.Background(), brokerTestPeerIP, "default", h.policy.Credentials["owner"], "")
+			if res.Class != brokerClassUnavailable || h.granter.calls.Load() != 0 {
+				t.Fatalf("class = %q, grant calls = %d", res.Class, h.granter.calls.Load())
+			}
+		})
+	}
+	// A complete identity sends every required field.
+	h := newBrokerHarness(t, func(broker.Request) (broker.Grant, error) {
+		return broker.Grant{Value: []byte(brokerTestToken), TTL: time.Minute}, nil
+	})
+	h.enroll()
+	if _, res := h.g.brokers.Secret(context.Background(), brokerTestPeerIP, "default", h.policy.Credentials["owner"], ""); res.refused() {
+		t.Fatalf("complete identity: %+v", res)
+	}
+	h.granter.mu.Lock()
+	r := h.granter.last
+	h.granter.mu.Unlock()
+	if r.Broker == "" || r.Name == "" || r.Peer.Authorizer.Type == "" || r.Peer.Authorizer.Name == "" || r.Peer.SubjectKey == "" || r.Peer.Metadata == nil {
+		t.Fatalf("request has an empty required field: %+v", r)
 	}
 }

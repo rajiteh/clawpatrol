@@ -2,9 +2,20 @@
   "schema_version": 1,
   "broker": "delegated",
   "name": "github-delegated",
-  "pod_uid": "6f1c2a9e-1b7d-4c55-9d0e-2f7a8b3c4d5e",
-  "pod_namespace": "sandboxes",
-  "pod_name": "sbx-7k2p9-0",
-  "profile": "sandboxes",
+  "peer_identity": {
+    "authorizer": {
+      "type": "kubernetes_token_review",
+      "name": "sandboxes"
+    },
+    "subject_key": "kubernetes:sandboxes:6f1c2a9e-1b7d-4c55-9d0e-2f7a8b3c4d5e",
+    "profile": "sandboxes",
+    "metadata": {
+      "node_name": "ip-10-0-1-23.ec2.internal",
+      "pod_name": "sbx-7k2p9-0",
+      "pod_namespace": "sandboxes",
+      "pod_uid": "6f1c2a9e-1b7d-4c55-9d0e-2f7a8b3c4d5e",
+      "service_account": "sandbox-runner"
+    }
+  },
   "credential": "owner-github"
 }

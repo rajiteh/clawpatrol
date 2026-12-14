@@ -9,7 +9,7 @@
 //	GET  /healthz   readiness
 //
 // Modes: ok, ok_extras, extras_only (no value: a missing slot for a
-// credential with one unnamed slot), denied, not_connected, pod_gone,
+// credential with one unnamed slot), denied, not_connected, peer_gone,
 // unavailable (500), bad_schema (schema_version 2).
 package main
 
@@ -28,11 +28,16 @@ type grantRequest struct {
 	SchemaVersion int    `json:"schema_version"`
 	Broker        string `json:"broker"`
 	Name          string `json:"name"`
-	PodUID        string `json:"pod_uid"`
-	PodNamespace  string `json:"pod_namespace"`
-	PodName       string `json:"pod_name"`
-	Profile       string `json:"profile,omitempty"`
-	Credential    string `json:"credential,omitempty"`
+	PeerIdentity  struct {
+		Authorizer struct {
+			Type string `json:"type"`
+			Name string `json:"name"`
+		} `json:"authorizer"`
+		SubjectKey string            `json:"subject_key"`
+		Profile    string            `json:"profile,omitempty"`
+		Metadata   map[string]string `json:"metadata"`
+	} `json:"peer_identity"`
+	Credential string `json:"credential,omitempty"`
 }
 
 type lastRequest struct {
@@ -97,7 +102,7 @@ func (s *server) grant(w http.ResponseWriter, r *http.Request) {
 	}
 	var req grantRequest
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&req); err != nil ||
-		req.SchemaVersion != 1 || req.Broker == "" || req.Name == "" || req.PodUID == "" {
+		req.SchemaVersion != 1 || req.Broker == "" || req.Name == "" || req.PeerIdentity.SubjectKey == "" {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"schema_version": 1, "error": "bad_request", "message": "invalid grant request"})
 		return
 	}
@@ -106,9 +111,9 @@ func (s *server) grant(w http.ResponseWriter, r *http.Request) {
 	s.last = lastRequest{grantRequest: req, Audience: audience(token), Count: s.count}
 	mode, value := s.mode, s.value
 	s.mu.Unlock()
-	log.Printf("fakebroker: grant name=%s pod_uid=%s pod=%s/%s mode=%s", req.Name, req.PodUID, req.PodNamespace, req.PodName, mode)
+	log.Printf("fakebroker: grant name=%s subject_key=%s mode=%s", req.Name, req.PeerIdentity.SubjectKey, mode)
 
-	grant := map[string]any{"schema_version": 1, "name": req.Name, "pod_uid": req.PodUID, "ttl_seconds": 1}
+	grant := map[string]any{"schema_version": 1, "name": req.Name, "subject_key": req.PeerIdentity.SubjectKey, "ttl_seconds": 1}
 	switch mode {
 	case "ok":
 		grant["value"] = value
@@ -123,7 +128,7 @@ func (s *server) grant(w http.ResponseWriter, r *http.Request) {
 	case "extras_only":
 		grant["extras"] = map[string]string{"api_key": "e2e-extra", "app_key": "e2e-extra"}
 		writeJSON(w, http.StatusOK, grant)
-	case "denied", "not_connected", "pod_gone":
+	case "denied", "not_connected", "peer_gone":
 		writeJSON(w, http.StatusForbidden, map[string]any{"schema_version": 1, "error": mode, "message": "e2e " + mode})
 	case "bad_schema":
 		grant["schema_version"] = 2

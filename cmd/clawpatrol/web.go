@@ -1312,6 +1312,10 @@ func (w *webMux) apiCredentialsSet(rw http.ResponseWriter, r *http.Request) {
 		http.Error(rw, "credential reads Kubernetes Secret "+secret+"; change the Secret instead", http.StatusConflict)
 		return
 	}
+	// The broker supplies a brokered credential's value for each pod, and
+	// the request path never reads the store for it. A stored value would
+	// be unused, so refuse it. The dashboard hides the form; this guards
+	// direct API calls.
 	if bs, ok := w.g.brokers.Status(body.ID); ok {
 		http.Error(rw, brokeredStoreError(bs.Ref), http.StatusConflict)
 		return
@@ -1479,6 +1483,7 @@ func (w *webMux) apiCredentialsClear(rw http.ResponseWriter, r *http.Request) {
 		http.Error(rw, "unknown credential: "+body.ID, 404)
 		return
 	}
+	// A brokered credential has no stored value to clear (see apiCredentialsSet).
 	if bs, ok := w.g.brokers.Status(body.ID); ok {
 		http.Error(rw, brokeredStoreError(bs.Ref), http.StatusConflict)
 		return
