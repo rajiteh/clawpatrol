@@ -3230,7 +3230,7 @@ func (g *Gateway) mitmHTTPSWithCertHost(c net.Conn, host, certHost string, ep *c
 				sec, res := g.brokers.Secret(req.Context(), pip, profile, cc.Credential, ev.ID)
 				setBrokerEventFields(&ev, res)
 				if res.refused() {
-					g.refuseBrokered(tc, req, cc.Credential.Symbol.Name, res, &ev, start, hitlRetryConsumedOperation, bufferedBody)
+					g.refuseBrokered(tc, req, cc.Credential.Symbol.Name, res, &ev, start, hitlRetryConsumedOperation, asyncOp, bufferedBody)
 					return
 				}
 				brokerSec = &sec
@@ -3274,6 +3274,7 @@ func (g *Gateway) mitmHTTPSWithCertHost(c net.Conn, host, certHost string, ep *c
 						if err := injector.InjectHTTP(req.Context(), req, sec); err != nil {
 							if rewritesRequest || brokerSec != nil {
 								log.Printf("transform %s: %v; failing closed", cc.Credential.Symbol.Name, err)
+								g.failHITLOperations(req.Context(), hitlRetryConsumedOperation, asyncOp, "credential injection failed")
 								_, _ = fmt.Fprintf(tc, "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
 								ev.Status = "502"
 								ev.Action = "error"
@@ -3982,7 +3983,7 @@ func runGateway(args []string) {
 	g.brokers = newBrokerSource(g.onboard.PeerIdentityForIP)
 	g.brokers.SetPolicy(policy)
 	if s, ok := g.secrets.(*gatewaySecretStore); ok {
-		s.brokered = g.brokers.Has
+		s.brokered = g.credentialIsBrokered
 	}
 	go g.brokers.Run(context.Background())
 	// Sweep tunnel pods orphaned by a previous daemon lifetime (a

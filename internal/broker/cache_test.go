@@ -416,3 +416,67 @@ func TestSettingsChangeAppliesOnRead(t *testing.T) {
 		t.Fatal("entry lost")
 	}
 }
+
+// blockingFetch returns a fetch that waits for release, then returns v.
+func blockingFetch(v string, started chan<- struct{}, release <-chan struct{}) Fetch {
+	return func(context.Context, bool) (Grant, error) {
+		started <- struct{}{}
+		<-release
+		return grantOf(v, time.Minute), nil
+	}
+}
+
+// A caller that arrives after a drop does not join the call made before
+// it, and the old call's result is not stored.
+func TestDropDiscardsInFlightCall(t *testing.T) {
+	for name, drop := range map[string]func(*Cache){
+		"broker":  func(c *Cache) { c.DropBroker(key.Broker) },
+		"name":    func(c *Cache) { c.DropName(key.Broker, key.Name) },
+		"subject": func(c *Cache) { c.PurgeSubject(key.SubjectKey) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			c, _ := newTestCache()
+			started, release := make(chan struct{}, 1), make(chan struct{})
+			oldDone := make(chan Grant, 1)
+			go func() {
+				g, _, _ := c.Get(bg, key, set, blockingFetch("old", started, release))
+				oldDone <- g
+			}()
+			<-started
+			drop(c)
+
+			var n atomic.Int32
+			g, _, err := c.Get(bg, key, set, okFetch("new", time.Minute, &n))
+			if err != nil || string(g.Value) != "new" || n.Load() != 1 {
+				t.Fatalf("after drop: %q %v calls=%d, want a new call", g.Value, err, n.Load())
+			}
+			close(release)
+			if g := <-oldDone; string(g.Value) != "old" {
+				t.Fatalf("old waiter got %q, want old", g.Value)
+			}
+			// The old call finished last, but its result was discarded.
+			g, res, _ := c.Get(bg, key, set, nil)
+			if !res.Cached || string(g.Value) != "new" {
+				t.Fatalf("cache holds %q cached=%t, want new", g.Value, res.Cached)
+			}
+		})
+	}
+}
+
+// A purge during a call keeps the result out of the cache.
+func TestPurgeDiscardsLateResult(t *testing.T) {
+	c, _ := newTestCache()
+	started, release := make(chan struct{}, 1), make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		_, _, _ = c.Get(bg, key, set, blockingFetch("late", started, release))
+		close(done)
+	}()
+	<-started
+	c.PurgeSubject(key.SubjectKey)
+	close(release)
+	<-done
+	if n := c.Len(key.Broker); n != 0 {
+		t.Fatalf("purged subject has %d entries after a late result", n)
+	}
+}

@@ -326,7 +326,7 @@ func TestBrokeredCredentialFailsClosed(t *testing.T) {
 
 func TestBrokeredCredentialHasNoStoreValue(t *testing.T) {
 	h := newBrokerHarness(t, nil)
-	store := &gatewaySecretStore{env: externalHTTPTestSecretStore{"owner": "env-value"}, brokered: h.g.brokers.Has}
+	store := &gatewaySecretStore{env: externalHTTPTestSecretStore{"owner": "env-value"}, brokered: h.g.credentialIsBrokered}
 	sec, err := store.Get("owner")
 	if err != nil || len(sec.Bytes) != 0 || len(sec.Extras) != 0 {
 		t.Fatalf("store Get for a brokered credential = %+v, %v; want not configured", sec, err)
@@ -385,7 +385,7 @@ func TestBrokerMissingSlotLogsSlotName(t *testing.T) {
 	if h.g.brokers.cache.Len("fake") != 0 {
 		t.Fatal("a grant with a missing slot was stored")
 	}
-	st, ok := h.g.brokers.Status("owner")
+	st, ok := h.g.brokers.Status(h.policy, "owner")
 	if !ok || st.LastMissingSlot != "value" {
 		t.Fatalf("status = %+v", st)
 	}
@@ -619,5 +619,56 @@ func TestBrokerRequiresCompleteIdentity(t *testing.T) {
 	h.granter.mu.Unlock()
 	if r.Broker == "" || r.Name == "" || r.Peer.Authorizer.Type == "" || r.Peer.Authorizer.Name == "" || r.Peer.SubjectKey == "" || r.Peer.Metadata == nil {
 		t.Fatalf("request has an empty required field: %+v", r)
+	}
+}
+
+// A brokered request that ends before the upstream leaves no async HITL
+// operation in executing_upstream.
+func TestFailHITLOperationsEndsAsyncOperation(t *testing.T) {
+	db := openHITLOperationTestDB(t)
+	store := NewHITLOperationStore(db)
+	now := time.Now().UTC()
+	op := createTestHITLOperation(t, store, HITLOperationCreate{
+		ID:                "hitl_op_broker",
+		State:             HITLOperationStateExecutingUpstream,
+		CreatedAt:         now,
+		SyncWaitDeadline:  now.Add(time.Minute),
+		ApprovalExpiresAt: now.Add(5 * time.Minute),
+	})
+	g := &Gateway{db: db}
+	g.failHITLOperations(context.Background(), nil, op, "broker:not_connected")
+	got, err := store.GetForPrincipal(context.Background(), op.ID, op.ProfileID, op.PrincipalID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.State != HITLOperationStateUpstreamFailed {
+		t.Fatalf("state = %s, want %s", got.State, HITLOperationStateUpstreamFailed)
+	}
+}
+
+// During a reload the policy can be newer than the broker state. The
+// request path and the dashboard read the credential from the policy, so
+// they agree with it, and a broker the state does not have fails closed.
+func TestBrokerStateBehindPolicy(t *testing.T) {
+	h := newBrokerHarness(t, nil)
+	h.enroll()
+	// Broker state from before the reload: no brokers, no credentials.
+	h.g.brokers.SetPolicy(nil)
+
+	if !h.g.credentialIsBrokered("owner") {
+		t.Fatal("secret store does not see the brokered credential of the current policy")
+	}
+	st, ok := h.g.brokers.Status(h.policy, "owner")
+	if !ok || st.Ref != "webhook_broker.fake" {
+		t.Fatalf("status = %+v %t", st, ok)
+	}
+	w := &webMux{g: h.g}
+	rows := w.statusList(httptest.NewRequest(http.MethodGet, "/api/status", nil))
+	if len(rows) != 1 || rows[0].Source == nil || rows[0].Source.Kind != config.SecretSourceBroker {
+		t.Fatalf("rows = %+v", rows)
+	}
+	_, res := h.g.brokers.Secret(context.Background(), brokerTestPeerIP, "default", h.policy.Credentials["owner"], "")
+	if res.Class != brokerClassUnavailable || h.granter.calls.Load() != 0 {
+		t.Fatalf("class = %q, grant calls = %d; want unavailable and no call", res.Class, h.granter.calls.Load())
 	}
 }

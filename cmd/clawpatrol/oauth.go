@@ -1279,7 +1279,7 @@ func (w *webMux) apiOAuthStart(rw http.ResponseWriter, r *http.Request) {
 		http.Error(rw, "no oauth integration: "+id, 400)
 		return
 	}
-	if bs, ok := w.g.brokers.Status(id); ok {
+	if bs, ok := w.g.brokers.Status(w.g.policy.Load(), id); ok {
 		http.Error(rw, brokeredStoreError(bs.Ref), http.StatusConflict)
 		return
 	}

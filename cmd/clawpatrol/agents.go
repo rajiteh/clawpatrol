@@ -848,7 +848,7 @@ func (w *webMux) statusList(r *http.Request) []IntegrationRow {
 				row.UpdatedAt = k8sStatus.ChangedAt.Unix()
 			}
 		}
-		if bs, ok := w.g.brokers.Status(name); ok {
+		if bs, ok := w.g.brokers.Status(policy, name); ok {
 			row = brokeredRow(row, ent.Framework.Secret.Name, bs)
 		}
 		out = append(out, row)
