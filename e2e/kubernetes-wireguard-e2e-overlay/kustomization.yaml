@@ -132,3 +132,23 @@ patches:
           httpGet: { path: /, port: 8082 }
           periodSeconds: 2
           failureThreshold: 3
+  # Brokered credential checks: the token that the gateway sends to the
+  # fake broker. The base example has it commented out.
+  - target: { group: apps, version: v1, kind: StatefulSet, name: clawpatrol-gateway }
+    patch: |-
+      - op: add
+        path: /spec/template/spec/volumes/-
+        value:
+          name: broker-token
+          projected:
+            sources:
+              - serviceAccountToken:
+                  audience: agent-connect-grant
+                  expirationSeconds: 600
+                  path: token
+      - op: add
+        path: /spec/template/spec/containers/0/volumeMounts/-
+        value:
+          name: broker-token
+          mountPath: /var/run/secrets/clawpatrol/broker
+          readOnly: true
