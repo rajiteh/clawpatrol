@@ -13,7 +13,13 @@ import (
 // Key identifies a cached grant. Profile is part of the key because the
 // broker can decide by profile, so a profile change must not reuse a
 // grant made for another profile.
-type Key struct{ Broker, Name, SubjectKey, Profile string }
+type Key struct {
+	Broker, Name, SubjectKey, Profile string
+	// Epoch changes when the broker's identity changes. A call that read
+	// the old broker state stores under the old epoch, which no new
+	// request reads.
+	Epoch uint64
+}
 
 // Settings are the cache limits for one Get call. They apply on read.
 type Settings struct {

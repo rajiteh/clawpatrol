@@ -144,6 +144,13 @@ func (h *brokerHarness) enroll() {
 	h.g.onboard.SetPeerIdentity(brokerTestPeerIP, brokerTestIdentity())
 }
 
+// epoch returns the cache key epoch of a broker.
+func (h *brokerHarness) epoch(name string) uint64 {
+	h.g.brokers.mu.RLock()
+	defer h.g.brokers.mu.RUnlock()
+	return h.g.brokers.brokers[name].epoch
+}
+
 func brokerTestIdentity() peerIdentity {
 	return peerIdentity{
 		AuthorizerType: "kubernetes_token_review", AuthorizerName: "agents",
@@ -420,6 +427,45 @@ func TestBrokerSetPolicyDropsEntries(t *testing.T) {
 	}
 }
 
+// A call that read the broker state before a URL change stores its grant
+// under the old epoch, so requests after the change do not read it.
+func TestBrokerEpochFollowsIdentity(t *testing.T) {
+	h := newBrokerHarness(t, func(broker.Request) (broker.Grant, error) {
+		return broker.Grant{Value: []byte(brokerTestToken), TTL: time.Minute}, nil
+	})
+	first := h.epoch("fake")
+	h.g.brokers.SetPolicy(h.policy)
+	if got := h.epoch("fake"); got != first {
+		t.Fatalf("epoch after same policy = %d, want %d", got, first)
+	}
+	gw, diags := config.LoadBytes([]byte(strings.Replace(brokerTestHCL, "broker.example.test", "other.example.test", 1)), "b.hcl")
+	if diags.HasErrors() {
+		t.Fatalf("load: %v", diags)
+	}
+	next, err := config.Compile(gw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.g.brokers.SetPolicy(next)
+	if got := h.epoch("fake"); got == first {
+		t.Fatal("epoch did not change with the broker URL")
+	}
+
+	// A late call from the old state stores under the old epoch.
+	stale := broker.Key{Broker: "fake", Name: "conn", SubjectKey: brokerTestSubject, Profile: "default", Epoch: first}
+	old := func(context.Context, bool) (broker.Grant, error) {
+		return broker.Grant{Value: []byte("from-old-broker"), TTL: time.Minute}, nil
+	}
+	if _, _, err := h.g.brokers.cache.Get(context.Background(), stale, broker.Settings{MaxTTL: time.Minute, RefreshAfter: 1}, old); err != nil {
+		t.Fatal(err)
+	}
+	h.enroll()
+	sec, res := h.g.brokers.Secret(context.Background(), brokerTestPeerIP, "default", next.Credentials["owner"], "")
+	if res.refused() || string(sec.Bytes) != brokerTestToken || res.Cached {
+		t.Fatalf("secret = %q res=%+v, want a fresh call to the new broker", sec.Bytes, res)
+	}
+}
+
 func TestBrokerPurgeSubjectOnCleanup(t *testing.T) {
 	g := newEnrollmentTestGateway(t)
 	g.brokers = newBrokerSource(g.onboard.PeerIdentityForIP)
@@ -684,7 +730,7 @@ func TestBrokerCachesFullGrantTrimsOnRead(t *testing.T) {
 	if res.refused() || string(sec.Bytes) != brokerTestToken || len(sec.Extras) != 0 {
 		t.Fatalf("secret = %q extras=%v res=%+v, want the value and no undeclared extras", sec.Bytes, sec.Extras, res)
 	}
-	key := broker.Key{Broker: "fake", Name: "conn", SubjectKey: brokerTestSubject, Profile: "default"}
+	key := broker.Key{Broker: "fake", Name: "conn", SubjectKey: brokerTestSubject, Profile: "default", Epoch: h.epoch("fake")}
 	g, cached, err := h.g.brokers.cache.Get(context.Background(), key, broker.Settings{MaxTTL: time.Minute, RefreshAfter: 1}, nil)
 	if err != nil || !cached.Cached || g.Extras["other"] != "x" {
 		t.Fatalf("cached grant = %+v cached=%t err=%v, want the full grant", g, cached.Cached, err)
@@ -702,5 +748,55 @@ func TestBrokerStatsSkipRemovedBroker(t *testing.T) {
 	h.g.brokers.mu.RUnlock()
 	if n != 0 {
 		t.Fatalf("stats entries = %d, want 0 for a removed broker", n)
+	}
+}
+
+// A failed same-subject re-register removes the old enrollment, so it must
+// also forget the identity on that IP. Needs a live userspace WireGuard
+// device.
+func TestBrokerIndexClearedOnFailedReRegister(t *testing.T) {
+	g := newEnrollmentTestGateway(t)
+	g.cfg.Store(enabledEnrollmentCfg())
+	g.policy.Store(enabledEnrollmentPolicy(t))
+	g.brokers = newBrokerSource(g.onboard.PeerIdentityForIP)
+	startEnrollmentTestWGServer(t, g)
+
+	id := enrollmentIdentity{
+		SubjectKey: "kubernetes:agents:uid-1", ReplacementKey: "kubernetes:agents:agent-1",
+		DisplayName: "agents/agent-1", Owner: "system:serviceaccount:agents:agent-runner", Profile: "default",
+	}
+	auth := fakeEnrollmentAuthorizer{typ: enrollmentAuthorizerKubernetesTokenRev, name: "agents"}
+	register := func(pub string) (enrollmentRegisterResponse, error) {
+		return g.registerEnrolledPeer(context.Background(), enabledEnrollmentCfg(), auth, id, enrollmentRegisterRequest{
+			Transport: enrollmentTransportWireGuard, WireGuardPublicKey: pub,
+		})
+	}
+	first, err := register(keyA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fetch := func(context.Context, bool) (broker.Grant, error) {
+		return broker.Grant{Value: []byte("v"), TTL: time.Minute}, nil
+	}
+	s := broker.Settings{MaxTTL: time.Minute, RefreshAfter: 0.75}
+	if _, _, err := g.brokers.cache.Get(context.Background(), broker.Key{Broker: "b", Name: "n", SubjectKey: id.SubjectKey}, s, fetch); err != nil {
+		t.Fatal(err)
+	}
+
+	// Token mint fails after the key swap, so the register rolls back.
+	if _, err := g.db.Exec("DROP TABLE peer_api_tokens"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := register(keyB); err == nil {
+		t.Fatal("expected register to fail")
+	}
+	if n := wgPeerRowsForIP(t, g, first.PeerIP); n != 0 {
+		t.Fatalf("wg_peers rows after rollback = %d, want 0", n)
+	}
+	if _, ok := g.onboard.PeerIdentityForIP(first.PeerIP); ok {
+		t.Fatal("rollback left the identity on the IP")
+	}
+	if n := g.brokers.cache.Len("b"); n != 0 {
+		t.Fatalf("rollback left %d cache entries for the subject", n)
 	}
 }
