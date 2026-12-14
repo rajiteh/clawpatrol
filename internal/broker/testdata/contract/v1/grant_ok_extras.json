@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "name": "datadog-api",
-  "pod_uid": "6f1c2a9e-1b7d-4c55-9d0e-2f7a8b3c4d5e",
+  "subject_key": "kubernetes:omnigent-sandboxes:6f1c2a9e-1b7d-4c55-9d0e-2f7a8b3c4d5e",
   "extras": {
     "api_key": "dd_api_example",
     "app_key": "dd_app_example"

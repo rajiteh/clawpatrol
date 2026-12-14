@@ -130,7 +130,7 @@ export type BrokerStatus = {
   // Grants held in the cache for this broker.
   entries: number;
   // Time of the last result per class: ok, denied, not_connected,
-  // pod_gone, unavailable.
+  // peer_gone, unavailable.
   last_result?: Record<string, number>;
   last_error_at?: number;
   last_error?: string;

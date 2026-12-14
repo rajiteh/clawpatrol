@@ -18,8 +18,14 @@ import (
 
 const uid = "6f1c2a9e-1b7d-4c55-9d0e-2f7a8b3c4d5e"
 
-var baseReq = Request{Broker: "agentcore", Name: "github-delegated", PodUID: uid,
-	PodNamespace: "ns", PodName: "pod-0", Profile: "prof", Credential: "cred"}
+const subjectKey = "kubernetes:omnigent-sandboxes:" + uid
+
+var baseReq = Request{Broker: "agentcore", Name: "github-delegated", Credential: "cred",
+	Peer: PeerIdentity{
+		Authorizer: Authorizer{Type: "kubernetes_token_review", Name: "agents"},
+		SubjectKey: subjectKey, Profile: "prof",
+		Metadata: map[string]string{"pod_uid": uid, "pod_namespace": "ns", "pod_name": "pod-0"},
+	}}
 
 type rig struct {
 	t     *testing.T
@@ -66,7 +72,7 @@ func newRigFn(t *testing.T, h http.HandlerFunc) *rig {
 }
 
 func okBody(extra string) string {
-	return `{"schema_version":1,"name":"github-delegated","pod_uid":"` + uid + `",` + extra + `}`
+	return `{"schema_version":1,"name":"github-delegated","subject_key":"` + subjectKey + `",` + extra + `}`
 }
 
 func TestGrantSuccess(t *testing.T) {
@@ -133,10 +139,10 @@ func TestGrantInvalid(t *testing.T) {
 		"ttl float":       okBody(`"value":"v","ttl_seconds":1.5`),
 		"value number":    okBody(`"value":5,"ttl_seconds":5`),
 		"not json":        `nope`,
-		"echo name":       `{"schema_version":1,"name":"other","pod_uid":"` + uid + `","value":"v","ttl_seconds":5}`,
-		"echo uid":        `{"schema_version":1,"name":"github-delegated","pod_uid":"x","value":"v","ttl_seconds":5}`,
-		"schema 2":        `{"schema_version":2,"name":"github-delegated","pod_uid":"` + uid + `","value":"v","ttl_seconds":5}`,
-		"schema missing":  `{"name":"github-delegated","pod_uid":"` + uid + `","value":"v","ttl_seconds":5}`,
+		"echo name":       `{"schema_version":1,"name":"other","subject_key":"` + subjectKey + `","value":"v","ttl_seconds":5}`,
+		"echo subject":    `{"schema_version":1,"name":"github-delegated","subject_key":"x","value":"v","ttl_seconds":5}`,
+		"schema 2":        `{"schema_version":2,"name":"github-delegated","subject_key":"` + subjectKey + `","value":"v","ttl_seconds":5}`,
+		"schema missing":  `{"name":"github-delegated","subject_key":"` + subjectKey + `","value":"v","ttl_seconds":5}`,
 	}
 	for name, body := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -174,7 +180,7 @@ func TestNoSubject(t *testing.T) {
 }
 
 func TestRefusals(t *testing.T) {
-	for _, code := range []string{CodeDenied, CodeNotConnected, CodePodGone} {
+	for _, code := range []string{CodeDenied, CodeNotConnected, CodePeerGone} {
 		r := newRig(t, 403, `{"schema_version":1,"error":"`+code+`","message":"m"}`)
 		_, err := r.c.Grant(context.Background(), baseReq, "")
 		var ref *Refusal
@@ -321,20 +327,28 @@ func TestRequestBody(t *testing.T) {
 	if _, err := r.c.Grant(context.Background(), baseReq, ""); err != nil {
 		t.Fatal(err)
 	}
-	var m map[string]any
+	var m struct {
+		SchemaVersion int          `json:"schema_version"`
+		Broker        string       `json:"broker"`
+		Credential    string       `json:"credential"`
+		PeerIdentity  PeerIdentity `json:"peer_identity"`
+	}
 	if err := json.Unmarshal(r.body, &m); err != nil {
 		t.Fatal(err)
 	}
-	if m["schema_version"] != float64(1) || m["broker"] != "agentcore" || m["profile"] != "prof" ||
-		m["credential"] != "cred" || m["pod_uid"] != uid || m["pod_namespace"] != "ns" || m["pod_name"] != "pod-0" {
-		t.Fatalf("%v", m)
+	p := m.PeerIdentity
+	if m.SchemaVersion != 1 || m.Broker != "agentcore" || m.Credential != "cred" || p.Profile != "prof" ||
+		p.SubjectKey != subjectKey || p.Authorizer.Type != "kubernetes_token_review" || p.Authorizer.Name != "agents" ||
+		p.Metadata["pod_uid"] != uid || p.Metadata["pod_namespace"] != "ns" || p.Metadata["pod_name"] != "pod-0" {
+		t.Fatalf("%s", r.body)
 	}
 	minReq := baseReq
-	minReq.Profile, minReq.Credential = "", ""
+	minReq.Peer.Profile, minReq.Credential, minReq.Peer.Metadata = "", "", nil
 	if _, err := r.c.Grant(context.Background(), minReq, ""); err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(string(r.body), "profile") || strings.Contains(string(r.body), "credential") {
+	if strings.Contains(string(r.body), "profile") || strings.Contains(string(r.body), "credential") ||
+		!strings.Contains(string(r.body), `"metadata":{}`) {
 		t.Fatalf("minimal body: %s", r.body)
 	}
 }

@@ -1,5 +1,5 @@
 {
   "schema_version": 1,
-  "error": "pod_gone",
+  "error": "peer_gone",
   "message": "pod omnigent-sandboxes/sbx-7k2p9-0 is gone"
 }

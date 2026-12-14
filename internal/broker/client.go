@@ -35,7 +35,7 @@ const (
 const (
 	CodeDenied       = "denied"
 	CodeNotConnected = "not_connected"
-	CodePodGone      = "pod_gone"
+	CodePeerGone     = "peer_gone"
 )
 
 var extrasKeyRe = regexp.MustCompile(`^[a-z0-9_]{1,63}$`)
@@ -43,24 +43,45 @@ var extrasKeyRe = regexp.MustCompile(`^[a-z0-9_]{1,63}$`)
 // ErrUnavailable wraps every failure that is not a refusal.
 var ErrUnavailable = errors.New("broker unavailable")
 
-// Request is sent with schema_version 1. Profile and Credential are context.
-type Request struct{ Broker, Name, PodUID, PodNamespace, PodName, Profile, Credential string }
-
-type wireRequest struct {
-	SchemaVersion int    `json:"schema_version"`
-	Broker        string `json:"broker"`
-	Name          string `json:"name"`
-	PodUID        string `json:"pod_uid"`
-	PodNamespace  string `json:"pod_namespace"`
-	PodName       string `json:"pod_name"`
-	Profile       string `json:"profile,omitempty"`
-	Credential    string `json:"credential,omitempty"`
+// Authorizer names the enrollment authorizer that admitted a peer.
+type Authorizer struct {
+	Type string `json:"type"`
+	Name string `json:"name"`
 }
 
-// MarshalJSON encodes the request in the contract's wire form.
+// PeerIdentity is what enrollment recorded for a peer. The authorizer
+// verified it at registration; the agent never supplies it. The
+// Metadata keys depend on Authorizer.Type.
+type PeerIdentity struct {
+	Authorizer Authorizer        `json:"authorizer"`
+	SubjectKey string            `json:"subject_key"`
+	Profile    string            `json:"profile,omitempty"`
+	Metadata   map[string]string `json:"metadata"`
+}
+
+// Request is sent with schema_version 1. Credential is context only.
+type Request struct {
+	Broker, Name string
+	Peer         PeerIdentity
+	Credential   string
+}
+
+type wireRequest struct {
+	SchemaVersion int          `json:"schema_version"`
+	Broker        string       `json:"broker"`
+	Name          string       `json:"name"`
+	PeerIdentity  PeerIdentity `json:"peer_identity"`
+	Credential    string       `json:"credential,omitempty"`
+}
+
+// MarshalJSON encodes the request in the contract's wire form. A nil
+// Metadata is sent as an empty object.
 func (r Request) MarshalJSON() ([]byte, error) {
-	return json.Marshal(wireRequest{SchemaVersion, r.Broker, r.Name, r.PodUID,
-		r.PodNamespace, r.PodName, r.Profile, r.Credential})
+	peer := r.Peer
+	if peer.Metadata == nil {
+		peer.Metadata = map[string]string{}
+	}
+	return json.Marshal(wireRequest{SchemaVersion, r.Broker, r.Name, peer, r.Credential})
 }
 
 // Grant holds the values of one secret.
@@ -72,7 +93,7 @@ type Grant struct {
 	AuditID string // audit only
 }
 
-// Refusal is returned for denied, not_connected and pod_gone.
+// Refusal is returned for denied, not_connected and peer_gone.
 type Refusal struct{ Code, Message string }
 
 func (r *Refusal) Error() string { return "broker refused (" + r.Code + ")" }
@@ -245,7 +266,7 @@ func (c *Client) Grant(ctx context.Context, r Request, requestID string) (Grant,
 type wireGrant struct {
 	SchemaVersion *int               `json:"schema_version"`
 	Name          string             `json:"name"`
-	PodUID        string             `json:"pod_uid"`
+	SubjectKey    string             `json:"subject_key"`
 	Value         *string            `json:"value"`
 	Extras        map[string]*string `json:"extras"`
 	TTLSeconds    *int64             `json:"ttl_seconds"`
@@ -264,7 +285,7 @@ func decodeGrant(data []byte, r Request) (Grant, error) {
 		}
 		return Grant{}, unavailable("schema_version missing")
 	}
-	if w.Name != r.Name || w.PodUID != r.PodUID {
+	if w.Name != r.Name || w.SubjectKey != r.Peer.SubjectKey {
 		return Grant{}, unavailable("echo mismatch")
 	}
 	if w.Value == nil && len(w.Extras) == 0 {
@@ -313,7 +334,7 @@ func decodeRefusal(data []byte) error {
 	}
 	code := w.Error
 	switch code {
-	case CodeDenied, CodeNotConnected, CodePodGone:
+	case CodeDenied, CodeNotConnected, CodePeerGone:
 	default:
 		code = CodeDenied
 	}

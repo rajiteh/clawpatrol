@@ -24,14 +24,14 @@ const (
 	brokerClassOK          = "ok"
 	brokerClassDenied      = broker.CodeDenied
 	brokerClassNotConn     = broker.CodeNotConnected
-	brokerClassPodGone     = broker.CodePodGone
+	brokerClassPeerGone    = broker.CodePeerGone
 	brokerClassUnavailable = "unavailable"
 )
 
 const (
 	brokerSweepInterval = 30 * time.Second
-	// brokerNotEnrolledMessage is the refusal for a peer that the pod
-	// identity index does not know.
+	// brokerNotEnrolledMessage is the refusal for a peer that has no
+	// enrollment identity.
 	brokerNotEnrolledMessage = "brokered credentials need an enrolled workload"
 )
 
@@ -86,11 +86,19 @@ type brokerResult struct {
 
 func (r brokerResult) refused() bool { return r.Class != brokerClassOK }
 
-// brokerSource joins the pod identity index, the grant cache, the slot
+// brokerSource joins the peer identity lookup, the grant cache, the slot
 // check and the request path.
+//
+// A nil *brokerSource is valid and acts as a source with no brokered
+// credentials. Only runGateway creates one; the Gateway values that
+// tests and other commands build leave g.brokers nil, and shared code
+// (enrollment cleanup, the dashboard, the secret store) calls it
+// without a check. This follows k8sSecretSource.
 type brokerSource struct {
-	index *podIdentityIndex
-	cache *broker.Cache
+	// identity returns the enrollment identity of a peer IP. The gateway
+	// passes onboardRegistry.PeerIdentityForIP.
+	identity func(ip string) (peerIdentity, bool)
+	cache    *broker.Cache
 	// newClient builds a grant client. Tests replace it.
 	newClient func(cfg broker.ClientConfig) (brokerGranter, error)
 
@@ -100,10 +108,10 @@ type brokerSource struct {
 	stats   map[string]*brokerStats
 }
 
-func newBrokerSource(index *podIdentityIndex) *brokerSource {
+func newBrokerSource(identity func(ip string) (peerIdentity, bool)) *brokerSource {
 	return &brokerSource{
-		index: index,
-		cache: broker.NewCache(nil),
+		identity: identity,
+		cache:    broker.NewCache(nil),
 		newClient: func(cfg broker.ClientConfig) (brokerGranter, error) {
 			return broker.NewClient(cfg)
 		},
@@ -129,6 +137,8 @@ func (s *brokerSource) SetPolicy(policy *config.CompiledPolicy) {
 	if s == nil {
 		return
 	}
+	// Build the next state outside the lock. A nil policy removes all
+	// brokers and brokered credentials.
 	nextBrokers := map[string]*brokerState{}
 	nextCreds := map[string]brokeredCredential{}
 	if policy != nil {
@@ -168,13 +178,19 @@ func (s *brokerSource) SetPolicy(policy *config.CompiledPolicy) {
 	var dropNames []nameKey
 	for name, next := range nextBrokers {
 		prev := s.brokers[name]
+		// Same identity and timeout: keep the client and its entries.
 		if prev != nil && prev.ident == next.ident && prev.timeout == next.timeout && prev.client != nil {
 			next.client = prev.client
 			continue
 		}
+		// A changed URL, token file, CA or allow_insecure can point at
+		// another broker, so grants from the old one must go. A timeout
+		// change only needs a new client.
 		if prev != nil && prev.ident != next.ident {
 			dropBrokers = append(dropBrokers, name)
 		}
+		// A client error is not fatal: requests for this broker fail
+		// closed as unavailable, and the dashboard shows the error.
 		c, err := s.newClient(broker.ClientConfig{
 			URL: next.ident.URL, TokenFile: next.ident.TokenFile, CAFile: next.ident.CAFile,
 			AllowInsecure: next.ident.AllowInsecure, Timeout: next.timeout,
@@ -186,12 +202,16 @@ func (s *brokerSource) SetPolicy(policy *config.CompiledPolicy) {
 			next.client = c
 		}
 	}
+	// A removed broker loses its entries and its dashboard stats.
 	for name := range s.brokers {
 		if _, ok := nextBrokers[name]; !ok {
 			dropBrokers = append(dropBrokers, name)
 			delete(s.stats, name)
 		}
 	}
+	// A removed or changed credential loses the entries of its old
+	// (via, name), because the held grants were checked against the old
+	// slots.
 	for name, prev := range s.creds {
 		next, ok := nextCreds[name]
 		if !ok || next.Via != prev.Via || next.Name != prev.Name || next.Type != prev.Type || !slices.Equal(next.Slots, prev.Slots) {
@@ -202,6 +222,8 @@ func (s *brokerSource) SetPolicy(policy *config.CompiledPolicy) {
 	s.creds = nextCreds
 	s.mu.Unlock()
 
+	// Drop after the unlock: the cache has its own lock, and s.mu is a
+	// leaf lock.
 	for _, name := range dropBrokers {
 		s.cache.DropBroker(name)
 	}
@@ -221,23 +243,27 @@ func (s *brokerSource) Has(credential string) bool {
 	return ok
 }
 
-// PurgePod removes every cache entry for a pod.
-func (s *brokerSource) PurgePod(uid string) {
-	if s == nil || uid == "" {
+// PurgeSubject removes every cache entry for an enrolled subject.
+func (s *brokerSource) PurgeSubject(subject string) {
+	if s == nil || subject == "" {
 		return
 	}
-	s.cache.PurgePod(uid)
+	s.cache.PurgeSubject(subject)
 }
 
 // Secret returns the values of a brokered credential for the peer that
-// sent the request. A result other than ok means the request must not
-// reach the upstream.
-func (s *brokerSource) Secret(ctx context.Context, pip string, cred *config.Entity, requestID string) (runtime.Secret, brokerResult) {
+// sent the request. profile is the profile that the request path
+// resolved for the peer, so the broker sees the same profile as the
+// rules. A result other than ok means the request must not reach the
+// upstream.
+func (s *brokerSource) Secret(ctx context.Context, pip, profile string, cred *config.Entity, requestID string) (runtime.Secret, brokerResult) {
 	unavailable := brokerResult{Class: brokerClassUnavailable}
 	if s == nil || cred == nil || cred.Symbol == nil {
 		return runtime.Secret{}, unavailable
 	}
 	credName := cred.Symbol.Name
+	// Read the credential and its broker in one snapshot, so a reload
+	// cannot pair a credential with another policy's broker.
 	s.mu.RLock()
 	bc, ok := s.creds[credName]
 	st := s.brokers[bc.Via]
@@ -246,25 +272,49 @@ func (s *brokerSource) Secret(ctx context.Context, pip string, cred *config.Enti
 		log.Printf("broker: credential %s is not a brokered credential", credName)
 		return runtime.Secret{}, unavailable
 	}
-	id, ok := s.index.Get(pip)
+	// The broker acts for an enrolled subject, so a peer that did not
+	// enroll gets no grant. The broker is not called.
+	var id peerIdentity
+	ok = false
+	if s.identity != nil {
+		id, ok = s.identity(pip)
+	}
 	if !ok {
 		return runtime.Secret{}, brokerResult{Class: brokerClassDenied, Message: brokerNotEnrolledMessage}
 	}
+	// The contract requires these fields to be non-empty. An identity
+	// without them (for example a wg_peers row with no authorizer) gets
+	// no broker call.
+	if id.AuthorizerType == "" || id.AuthorizerName == "" || id.SubjectKey == "" {
+		log.Printf("broker %s: ERROR: credential %s peer %s: enrollment identity has no authorizer or subject key", bc.Via, credName, pip)
+		return runtime.Secret{}, unavailable
+	}
+	// SetPolicy could not build a client (for example a bad ca_file).
 	if st == nil || st.client == nil {
 		log.Printf("broker %s: ERROR: no client for credential %s", bc.Via, credName)
 		return runtime.Secret{}, unavailable
 	}
 	req := broker.Request{
-		Broker: st.name, Name: bc.Name,
-		PodUID: id.UID, PodNamespace: id.Namespace, PodName: id.Name,
-		Profile: id.Profile, Credential: credName,
+		Broker: st.name, Name: bc.Name, Credential: credName,
+		Peer: broker.PeerIdentity{
+			Authorizer: broker.Authorizer{Type: id.AuthorizerType, Name: id.AuthorizerName},
+			SubjectKey: id.SubjectKey,
+			Profile:    profile,
+			Metadata:   id.Metadata,
+		},
 	}
 	fetch := func(ctx context.Context, refresh bool) (broker.Grant, error) {
 		return s.fetch(ctx, st, bc, credName, req, pip, requestID, refresh)
 	}
-	key := broker.Key{Broker: st.name, Name: bc.Name, PodUID: id.UID}
+	// The key has the subject key, not the peer IP: an IP that a new
+	// subject reuses never reads the grant of the old one. It also has
+	// the profile, which an operator can change from the dashboard.
+	key := broker.Key{Broker: st.name, Name: bc.Name, SubjectKey: id.SubjectKey, Profile: profile}
 	grant, res, err := s.cache.Get(ctx, key, st.settings, fetch)
 	if err != nil {
+		// A refusal keeps its class and message for the refusal body. Any
+		// other error (timeout, bad response, missing slot) is
+		// unavailable.
 		var ref *broker.Refusal
 		if errors.As(err, &ref) {
 			return runtime.Secret{}, brokerResult{Class: ref.Code, Message: ref.Message, Cached: res.Cached}
@@ -318,8 +368,8 @@ func (s *brokerSource) fetch(ctx context.Context, st *brokerState, bc brokeredCr
 	if err != nil && class == brokerClassUnavailable {
 		errText = " error=" + quoteLog(err.Error())
 	}
-	log.Printf("broker %s: %sgrant connector=%s credential=%s pod_uid=%s pod=%s/%s peer=%s result=%s slots=%s subject=%s audit_id=%s duration=%s cached=false refresh=%t%s",
-		st.name, level, bc.Name, credName, req.PodUID, req.PodNamespace, req.PodName, pip, class,
+	log.Printf("broker %s: %sgrant connector=%s credential=%s subject_key=%s authorizer=%s/%s peer=%s result=%s slots=%s subject=%s audit_id=%s duration=%s cached=false refresh=%t%s",
+		st.name, level, bc.Name, credName, req.Peer.SubjectKey, req.Peer.Authorizer.Type, req.Peer.Authorizer.Name, pip, class,
 		strings.Join(received, ","), quoteLog(grant.Subject), quoteLog(grant.AuditID),
 		time.Since(start).Round(time.Millisecond), refresh, errText)
 	if err != nil {
@@ -393,6 +443,9 @@ func checkBrokerSlots(g broker.Grant, slots []string) (broker.Grant, *string, []
 	return out, nil, dropped
 }
 
+// statsLocked returns the stats of a broker and creates them on first
+// use. The Locked suffix means that the caller must hold s.mu for
+// writing.
 func (s *brokerSource) statsLocked(name string) *brokerStats {
 	st := s.stats[name]
 	if st == nil {
@@ -402,6 +455,8 @@ func (s *brokerSource) statsLocked(name string) *brokerStats {
 	return st
 }
 
+// noteResult records the result class of a grant call for the
+// dashboard.
 func (s *brokerSource) noteResult(name, class string, err error) {
 	now := time.Now()
 	s.mu.Lock()
@@ -414,6 +469,8 @@ func (s *brokerSource) noteResult(name, class string, err error) {
 	}
 }
 
+// noteMissingSlot logs a grant with no value for a declared slot and
+// records the slot name for the dashboard. It logs the slot name only.
 func (s *brokerSource) noteMissingSlot(name, credName, connector, slot string) {
 	label := slot
 	if label == "" {
@@ -431,8 +488,8 @@ func brokerResponse(credential string, r brokerResult) (int, string) {
 	switch r.Class {
 	case brokerClassDenied, brokerClassNotConn:
 		return http.StatusForbidden, fmt.Sprintf("clawpatrol: credential %s refused (%s): %s", credential, r.Class, r.Message)
-	case brokerClassPodGone:
-		return http.StatusForbidden, fmt.Sprintf("clawpatrol: credential %s refused (pod_gone)", credential)
+	case brokerClassPeerGone:
+		return http.StatusForbidden, fmt.Sprintf("clawpatrol: credential %s refused (peer_gone)", credential)
 	default:
 		return http.StatusBadGateway, fmt.Sprintf("clawpatrol: credential %s unavailable, retry later", credential)
 	}
@@ -451,6 +508,26 @@ func writeBrokerRefusal(w io.Writer, credential string, r brokerResult, ev *Even
 	}
 	ev.Reason = "broker:" + r.Class
 	return code
+}
+
+// refuseBrokered ends a request whose brokered credential has no grant.
+// It does what the policy deny path does: it marks a consumed HITL retry
+// grant as failed, writes the refusal response, keeps the request capture
+// and emits the event. No bytes of the response were written before,
+// and the caller closes the connection after it returns. The request
+// holds only the placeholder, so the capture has no credential value.
+func (g *Gateway) refuseBrokered(w io.Writer, req *http.Request, credential string, r brokerResult, ev *Event, start time.Time, hitlOp *HITLOperation, buffered bufferedHTTPBodyResult) {
+	if hitlOp != nil {
+		if err := g.transitionConsumedHITLRetryGrant(context.Background(), *hitlOp, HITLOperationStateUpstreamFailed, "broker:"+r.Class); err != nil {
+			log.Printf("hitl retry transition %s to %s: %v", hitlOp.ID, HITLOperationStateUpstreamFailed, err)
+		}
+	}
+	writeBrokerRefusal(w, credential, r, ev)
+	ev.Ms = time.Since(start).Milliseconds()
+	if cfg := g.cfg.Load(); cfg != nil {
+		applyTerminalRequestCapture(ev, req, buffered, cfg.BodyStorageLimit())
+	}
+	g.emitEnd(*ev)
 }
 
 // setBrokerEventFields copies the audit fields of a broker lookup.

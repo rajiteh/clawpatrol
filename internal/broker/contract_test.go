@@ -21,11 +21,21 @@ func fixture(t *testing.T, name string) []byte {
 }
 
 func TestContractRequests(t *testing.T) {
-	full := Request{Broker: "agentcore", Name: "github-delegated", PodUID: uid,
-		PodNamespace: "omnigent-sandboxes", PodName: "sbx-7k2p9-0",
-		Profile: "omnigent-sandboxes", Credential: "owner-github"}
+	full := Request{Broker: "agentcore", Name: "github-delegated", Credential: "owner-github",
+		Peer: PeerIdentity{
+			Authorizer: Authorizer{Type: "kubernetes_token_review", Name: "sandboxes"},
+			SubjectKey: subjectKey,
+			Profile:    "omnigent-sandboxes",
+			Metadata: map[string]string{
+				"node_name":       "ip-10-0-1-23.ec2.internal",
+				"pod_name":        "sbx-7k2p9-0",
+				"pod_namespace":   "omnigent-sandboxes",
+				"pod_uid":         uid,
+				"service_account": "sandbox-runner",
+			},
+		}}
 	minReq := full
-	minReq.Profile, minReq.Credential = "", ""
+	minReq.Peer.Profile, minReq.Credential = "", ""
 	for file, r := range map[string]Request{"request.json": full, "request_minimal.json": minReq} {
 		b, err := json.MarshalIndent(r, "", "  ")
 		if err != nil {
@@ -44,7 +54,7 @@ func serveFixture(t *testing.T, status int, file string) error {
 		w.WriteHeader(status)
 		_, _ = w.Write(body)
 	})
-	req := Request{Broker: "agentcore", Name: "github-delegated", PodUID: uid}
+	req := Request{Broker: "agentcore", Name: "github-delegated", Peer: PeerIdentity{SubjectKey: subjectKey}}
 	if file == "grant_ok_extras.json" {
 		req.Name = "datadog-api"
 	}
@@ -79,7 +89,7 @@ func TestContractRefusals(t *testing.T) {
 	want := map[string]Refusal{
 		"refusal_denied.json":        {CodeDenied, "profile omnigent-sandboxes may not use connector github-delegated"},
 		"refusal_not_connected.json": {CodeNotConnected, "name@fox.com has not connected github-delegated"},
-		"refusal_pod_gone.json":      {CodePodGone, "pod omnigent-sandboxes/sbx-7k2p9-0 is gone"},
+		"refusal_peer_gone.json":     {CodePeerGone, "pod omnigent-sandboxes/sbx-7k2p9-0 is gone"},
 	}
 	for f, w := range want {
 		err := serveFixture(t, 403, f)

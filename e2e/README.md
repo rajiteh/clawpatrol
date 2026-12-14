@@ -85,7 +85,7 @@ The script validates:
   `SSL_CERT_FILE` set to the cluster CA. For each fake broker mode the agent
   sends a `SelfSubjectReview`: `ok` and a grant with `extras` and unknown
   fields inject the token; a grant with no value gives 502 and a missing-slot
-  log line; `denied`, `not_connected` and `pod_gone` give 403; a 500 and a
+  log line; `denied`, `not_connected` and `peer_gone` give 403; a 500 and a
   wrong `schema_version` give 502. The grant request must name the agent
   Pod, and the gateway token must have audience `agent-connect-grant`. The
   gateway log must not contain a brokered value (set
