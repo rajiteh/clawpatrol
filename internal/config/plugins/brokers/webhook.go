@@ -6,15 +6,14 @@ package brokers
 // internal/broker. This file holds only the config schema.
 
 import (
-	"errors"
 	"fmt"
-	"net/url"
 	"time"
 
 	"github.com/hashicorp/hcl/v2"
 	"github.com/hashicorp/hcl/v2/hclwrite"
 	"github.com/zclconf/go-cty/cty"
 
+	"github.com/denoland/clawpatrol/internal/broker"
 	"github.com/denoland/clawpatrol/internal/config"
 )
 
@@ -98,26 +97,6 @@ func mustDuration(s, def string) time.Duration {
 	return d
 }
 
-// validateURL is a copy of the webhook approver's URL check (PR #24),
-// with http allowed when allowInsecure is set.
-func validateURL(raw string, allowInsecure bool) error {
-	u, err := url.Parse(raw)
-	if err != nil {
-		return err
-	}
-	schemeOK := u.Scheme == "https" || (allowInsecure && u.Scheme == "http")
-	if u.Host == "" || u.Opaque != "" || !schemeOK {
-		if allowInsecure {
-			return errors.New("URL must be an absolute HTTPS or HTTP URL")
-		}
-		return errors.New("URL must be an absolute HTTPS URL. Set allow_insecure = true to use http in tests")
-	}
-	if u.User != nil || u.RawQuery != "" || u.Fragment != "" {
-		return errors.New("URL must not contain user info, a query, or a fragment")
-	}
-	return nil
-}
-
 func validate(decoded any, name string, ctx *config.BuildCtx) hcl.Diagnostics {
 	w := decoded.(*WebhookBroker)
 	var diags hcl.Diagnostics
@@ -133,7 +112,7 @@ func validate(decoded any, name string, ctx *config.BuildCtx) hcl.Diagnostics {
 			Subject:  subject,
 		})
 	}
-	if err := validateURL(w.URL, w.AllowInsecure); err != nil {
+	if err := broker.ValidateURL(w.URL, w.AllowInsecure); err != nil {
 		bad("url", err.Error())
 	}
 	durations := []struct {

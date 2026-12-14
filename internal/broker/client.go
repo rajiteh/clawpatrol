@@ -130,9 +130,9 @@ func ValidateURL(raw string, allowInsecure bool) error {
 	schemeOK := u.Scheme == "https" || (allowInsecure && u.Scheme == "http")
 	if !schemeOK || u.Host == "" || u.Opaque != "" {
 		if allowInsecure {
-			return errors.New("URL must be an absolute HTTP or HTTPS URL")
+			return errors.New("URL must be an absolute HTTPS or HTTP URL")
 		}
-		return errors.New("URL must be an absolute HTTPS URL")
+		return errors.New("URL must be an absolute HTTPS URL. Set allow_insecure = true to use http in tests")
 	}
 	if u.User != nil || u.RawQuery != "" || u.Fragment != "" {
 		return errors.New("URL must not contain user info, a query, or a fragment")
@@ -155,6 +155,10 @@ type Client struct {
 	tokenFile string
 	hc        *http.Client
 }
+
+// CloseIdleConnections closes the client's idle connections. The
+// gateway calls it when a reload replaces the client.
+func (c *Client) CloseIdleConnections() { c.hc.CloseIdleConnections() }
 
 // NewClient validates the config and loads the CA file once.
 func NewClient(cfg ClientConfig) (*Client, error) {

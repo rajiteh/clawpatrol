@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"net/http"
 	"slices"
 	"sort"
@@ -162,22 +163,26 @@ func (s *brokerSource) SetPolicy(policy *config.CompiledPolicy) {
 			}
 		}
 		for name, ent := range policy.Credentials {
-			ref := ent.Framework.Secret
-			if !ref.IsBroker() || ent.Plugin == nil {
-				continue
-			}
-			nextCreds[name] = brokeredCredential{
-				Via: ref.Via, Name: ref.Name, Type: ent.Plugin.Type, Slots: config.BrokerSlots(ent.Body),
+			if bc, ok := brokeredCredentialOf(ent); ok {
+				nextCreds[name] = bc
 			}
 		}
 	}
 
-	s.mu.Lock()
+	// Snapshot the current brokers, then build new clients without the
+	// lock: a client reads its CA file, and the request path must not
+	// wait for that. Reloads are serialized by the caller, so the
+	// snapshot cannot go stale before the swap below.
+	s.mu.RLock()
+	prevBrokers := maps.Clone(s.brokers)
+	s.mu.RUnlock()
+
 	var dropBrokers []string
 	type nameKey struct{ via, name string }
 	var dropNames []nameKey
+	var retired []brokerGranter
 	for name, next := range nextBrokers {
-		prev := s.brokers[name]
+		prev := prevBrokers[name]
 		// Same identity and timeout: keep the client and its entries.
 		if prev != nil && prev.ident == next.ident && prev.timeout == next.timeout && prev.client != nil {
 			next.client = prev.client
@@ -188,6 +193,9 @@ func (s *brokerSource) SetPolicy(policy *config.CompiledPolicy) {
 		// change only needs a new client.
 		if prev != nil && prev.ident != next.ident {
 			dropBrokers = append(dropBrokers, name)
+		}
+		if prev != nil && prev.client != nil {
+			retired = append(retired, prev.client)
 		}
 		// A client error is not fatal: requests for this broker fail
 		// closed as unavailable, and the dashboard shows the error.
@@ -202,11 +210,16 @@ func (s *brokerSource) SetPolicy(policy *config.CompiledPolicy) {
 			next.client = c
 		}
 	}
+
+	s.mu.Lock()
 	// A removed broker loses its entries and its dashboard stats.
-	for name := range s.brokers {
+	for name, prev := range s.brokers {
 		if _, ok := nextBrokers[name]; !ok {
 			dropBrokers = append(dropBrokers, name)
 			delete(s.stats, name)
+			if prev.client != nil {
+				retired = append(retired, prev.client)
+			}
 		}
 	}
 	// A removed or changed credential loses the entries of its old
@@ -230,16 +243,34 @@ func (s *brokerSource) SetPolicy(policy *config.CompiledPolicy) {
 	for _, k := range dropNames {
 		s.cache.DropName(k.via, k.name)
 	}
+	// Calls in flight on a retired client finish; only its idle
+	// connections close now.
+	for _, c := range retired {
+		if ic, ok := c.(interface{ CloseIdleConnections() }); ok {
+			ic.CloseIdleConnections()
+		}
+	}
 }
 
-// Has reports whether the credential gets its values from a broker.
-func (s *brokerSource) Has(credential string) bool {
-	if s == nil {
+// brokeredCredentialOf returns the brokered view of a credential entity,
+// and false when the entity has no secret "broker" block.
+func brokeredCredentialOf(ent *config.Entity) (brokeredCredential, bool) {
+	if ent == nil || ent.Plugin == nil || !ent.Framework.Secret.IsBroker() {
+		return brokeredCredential{}, false
+	}
+	ref := ent.Framework.Secret
+	return brokeredCredential{Via: ref.Via, Name: ref.Name, Type: ent.Plugin.Type, Slots: config.BrokerSlots(ent.Body)}, true
+}
+
+// credentialIsBrokered reports whether the current policy gives the
+// credential a secret "broker" block. The secret store uses it, so it
+// reads the same policy as the request path.
+func (g *Gateway) credentialIsBrokered(name string) bool {
+	policy := g.policy.Load()
+	if policy == nil {
 		return false
 	}
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	_, ok := s.creds[credential]
+	_, ok := brokeredCredentialOf(policy.Credentials[name])
 	return ok
 }
 
@@ -262,16 +293,18 @@ func (s *brokerSource) Secret(ctx context.Context, pip, profile string, cred *co
 		return runtime.Secret{}, unavailable
 	}
 	credName := cred.Symbol.Name
-	// Read the credential and its broker in one snapshot, so a reload
-	// cannot pair a credential with another policy's broker.
-	s.mu.RLock()
-	bc, ok := s.creds[credName]
-	st := s.brokers[bc.Via]
-	s.mu.RUnlock()
+	// The credential's via, name and slots come from the entity, which is
+	// from the same policy snapshot as the rest of the request. During a
+	// reload the broker state can still be the old one; a broker that it
+	// does not have yet fails closed below.
+	bc, ok := brokeredCredentialOf(cred)
 	if !ok {
 		log.Printf("broker: credential %s is not a brokered credential", credName)
 		return runtime.Secret{}, unavailable
 	}
+	s.mu.RLock()
+	st := s.brokers[bc.Via]
+	s.mu.RUnlock()
 	// The broker acts for an enrolled subject, so a peer that did not
 	// enroll gets no grant. The broker is not called.
 	var id peerIdentity
@@ -336,6 +369,10 @@ func (s *brokerSource) Secret(ctx context.Context, pip, profile string, cred *co
 func (s *brokerSource) fetch(ctx context.Context, st *brokerState, bc brokeredCredential, credName string, req broker.Request, pip, requestID string, refresh bool) (broker.Grant, error) {
 	start := time.Now()
 	grant, err := st.client.Grant(ctx, req, requestID)
+	// Keep the audit fields for the log line: a grant with a missing slot
+	// is reset below, and that line is the one to match with the broker's
+	// own record.
+	subject, auditID := grant.Subject, grant.AuditID
 	var received []string
 	if err == nil {
 		received = grantSlotNames(grant)
@@ -370,7 +407,7 @@ func (s *brokerSource) fetch(ctx context.Context, st *brokerState, bc brokeredCr
 	}
 	log.Printf("broker %s: %sgrant connector=%s credential=%s subject_key=%s authorizer=%s/%s peer=%s result=%s slots=%s subject=%s audit_id=%s duration=%s cached=false refresh=%t%s",
 		st.name, level, bc.Name, credName, req.Peer.SubjectKey, req.Peer.Authorizer.Type, req.Peer.Authorizer.Name, pip, class,
-		strings.Join(received, ","), quoteLog(grant.Subject), quoteLog(grant.AuditID),
+		strings.Join(received, ","), quoteLog(subject), quoteLog(auditID),
 		time.Since(start).Round(time.Millisecond), refresh, errText)
 	if err != nil {
 		return broker.Grant{}, err
@@ -510,18 +547,31 @@ func writeBrokerRefusal(w io.Writer, credential string, r brokerResult, ev *Even
 	return code
 }
 
-// refuseBrokered ends a request whose brokered credential has no grant.
-// It does what the policy deny path does: it marks a consumed HITL retry
-// grant as failed, writes the refusal response, keeps the request capture
-// and emits the event. No bytes of the response were written before,
-// and the caller closes the connection after it returns. The request
-// holds only the placeholder, so the capture has no credential value.
-func (g *Gateway) refuseBrokered(w io.Writer, req *http.Request, credential string, r brokerResult, ev *Event, start time.Time, hitlOp *HITLOperation, buffered bufferedHTTPBodyResult) {
-	if hitlOp != nil {
-		if err := g.transitionConsumedHITLRetryGrant(context.Background(), *hitlOp, HITLOperationStateUpstreamFailed, "broker:"+r.Class); err != nil {
-			log.Printf("hitl retry transition %s to %s: %v", hitlOp.ID, HITLOperationStateUpstreamFailed, err)
+// failHITLOperations marks the HITL operations of a request that ends
+// before the upstream as upstream_failed: a consumed retry grant, and an
+// async operation that an approval moved to executing_upstream. Without
+// this they stay open after the request is gone.
+func (g *Gateway) failHITLOperations(ctx context.Context, retry *HITLOperation, async HITLOperation, reason string) {
+	if retry != nil {
+		if err := g.transitionConsumedHITLRetryGrant(context.Background(), *retry, HITLOperationStateUpstreamFailed, reason); err != nil {
+			log.Printf("hitl retry transition %s to %s: %v", retry.ID, HITLOperationStateUpstreamFailed, err)
 		}
 	}
+	if async.ID != "" {
+		if _, err := g.transitionAsyncHITLOperation(ctx, async, HITLOperationStateUpstreamFailed, reason); err != nil {
+			log.Printf("hitl async operation upstream failed %s: %v", async.ID, err)
+		}
+	}
+}
+
+// refuseBrokered ends a request whose brokered credential has no grant.
+// It does what the policy deny path does: it ends the request's HITL
+// operations, writes the refusal response, keeps the request capture and
+// emits the event. No bytes of the response were written before, and
+// the caller closes the connection after it returns. The request holds
+// only the placeholder, so the capture has no credential value.
+func (g *Gateway) refuseBrokered(w io.Writer, req *http.Request, credential string, r brokerResult, ev *Event, start time.Time, hitlRetry *HITLOperation, hitlAsync HITLOperation, buffered bufferedHTTPBodyResult) {
+	g.failHITLOperations(req.Context(), hitlRetry, hitlAsync, "broker:"+r.Class)
 	writeBrokerRefusal(w, credential, r, ev)
 	ev.Ms = time.Since(start).Milliseconds()
 	if cfg := g.cfg.Load(); cfg != nil {
@@ -564,24 +614,27 @@ type brokerStatusView struct {
 	ClientError     string           `json:"client_error,omitempty"`
 }
 
-// Status returns the dashboard view of the broker that a credential
-// uses, and false when the credential is not brokered.
-func (s *brokerSource) Status(credential string) (brokerStatusView, bool) {
-	if s == nil {
+// Status returns the dashboard view of the broker that a credential in
+// policy uses, and false when the credential is not brokered there. It
+// decides from the caller's policy snapshot, so it agrees with the
+// entity that the caller reads.
+func (s *brokerSource) Status(policy *config.CompiledPolicy, credential string) (brokerStatusView, bool) {
+	if s == nil || policy == nil {
 		return brokerStatusView{}, false
 	}
-	s.mu.RLock()
-	bc, ok := s.creds[credential]
+	bc, ok := brokeredCredentialOf(policy.Credentials[credential])
 	if !ok {
-		s.mu.RUnlock()
 		return brokerStatusView{}, false
 	}
 	v := brokerStatusView{Name: bc.Via, Type: "webhook_broker"}
-	if st := s.brokers[bc.Via]; st != nil {
-		v.Type = st.typ
-		v.ClientError = st.clientErr
+	if cb := policy.BrokersByName[bc.Via]; cb != nil {
+		v.Type = cb.Type
 	}
 	v.Ref = v.Type + "." + bc.Via
+	s.mu.RLock()
+	if st := s.brokers[bc.Via]; st != nil {
+		v.ClientError = st.clientErr
+	}
 	if st := s.stats[bc.Via]; st != nil {
 		if len(st.LastResult) > 0 {
 			v.LastResult = map[string]int64{}

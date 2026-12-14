@@ -42,10 +42,11 @@ type flight struct {
 	done  chan struct{}
 	grant Grant
 	err   error
+	// discarded is set under Cache.mu when a drop or purge covers the
+	// key during the call. The call's waiters still get its result, but
+	// the result is not stored, and new callers start a new call.
+	discarded bool
 }
-
-// nameKey identifies one secret name of one broker, for DropName.
-type nameKey struct{ broker, name string }
 
 // Cache holds grants and refusals in memory.
 type Cache struct {
@@ -58,11 +59,6 @@ type Cache struct {
 	mu      sync.Mutex
 	entries map[Key]*entry
 	flights map[Key]*flight
-	// brokGen and nameGen count DropBroker and DropName calls. A grant
-	// call records them when it starts; if they changed when it ends,
-	// the config changed during the call and the result is not stored.
-	brokGen map[string]uint64
-	nameGen map[nameKey]uint64
 }
 
 // NewCache returns an empty cache. A nil now uses time.Now.
@@ -74,8 +70,6 @@ func NewCache(now func() time.Time) *Cache {
 		now:     now,
 		entries: map[Key]*entry{},
 		flights: map[Key]*flight{},
-		brokGen: map[string]uint64{},
-		nameGen: map[nameKey]uint64{},
 	}
 }
 
@@ -93,11 +87,6 @@ func held(g Grant, limit time.Duration) time.Duration {
 func (e *entry) times(limit time.Duration, frac float64) (expires, refreshAt time.Time) {
 	h := held(e.grant, limit)
 	return e.fetchedAt.Add(h), e.fetchedAt.Add(time.Duration(frac * float64(h)))
-}
-
-// gen returns the drop generations of a key. The caller holds c.mu.
-func (c *Cache) gen(k Key) [2]uint64 {
-	return [2]uint64{c.brokGen[k.Broker], c.nameGen[nameKey{k.Broker, k.Name}]}
 }
 
 // Get returns the grant for k, calling fetch on a miss or a refresh.
@@ -124,7 +113,7 @@ func (c *Cache) Get(ctx context.Context, k Key, s Settings, fetch Fetch) (Grant,
 				// one background refresh, so the caller does not wait.
 				if !now.Before(refreshAt) && !e.refreshing {
 					e.refreshing = true
-					go c.refresh(k, e, fetch, c.gen(k), s)
+					go c.refresh(k, e, fetch, s)
 				}
 				g := e.grant
 				c.mu.Unlock()
@@ -139,7 +128,7 @@ func (c *Cache) Get(ctx context.Context, k Key, s Settings, fetch Fetch) (Grant,
 	if f == nil {
 		f = &flight{done: make(chan struct{})}
 		c.flights[k] = f
-		go c.run(k, f, fetch, now, c.gen(k), s)
+		go c.run(k, f, fetch, now, s)
 	}
 	c.mu.Unlock()
 
@@ -155,15 +144,16 @@ func (c *Cache) Get(ctx context.Context, k Key, s Settings, fetch Fetch) (Grant,
 }
 
 // run makes the grant call of a flight, stores the result unless a drop
-// happened during the call, and wakes the waiters. It uses its own
-// context so that one caller that gives up does not fail the others.
-func (c *Cache) run(k Key, f *flight, fetch Fetch, start time.Time, gen [2]uint64, s Settings) {
+// or purge discarded the flight during the call, and wakes the waiters.
+// It uses its own context so that one caller that gives up does not
+// fail the others.
+func (c *Cache) run(k Key, f *flight, fetch Fetch, start time.Time, s Settings) {
 	g, err := fetch(context.Background(), false)
 	c.mu.Lock()
 	if c.flights[k] == f {
 		delete(c.flights, k)
 	}
-	if c.gen(k) == gen {
+	if !f.discarded {
 		c.store(k, g, err, start, s)
 	}
 	c.mu.Unlock()
@@ -175,12 +165,13 @@ func (c *Cache) run(k Key, f *flight, fetch Fetch, start time.Time, gen [2]uint6
 // a refusal replaces the entry. An unavailable result keeps the held
 // grant until it expires and clears refreshing, so the next hit tries
 // again.
-func (c *Cache) refresh(k Key, e *entry, fetch Fetch, gen [2]uint64, s Settings) {
+func (c *Cache) refresh(k Key, e *entry, fetch Fetch, s Settings) {
 	g, err := fetch(context.Background(), true)
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	// The entry was replaced, purged or dropped during the call.
-	if c.entries[k] != e || c.gen(k) != gen {
+	// The entry was replaced, purged or dropped during the call: every
+	// drop and purge deletes the entry, so this check covers them all.
+	if c.entries[k] != e {
 		return
 	}
 	var ref *Refusal
@@ -214,12 +205,25 @@ func (c *Cache) store(k Key, g Grant, err error, fetchedAt time.Time, s Settings
 	}
 }
 
-// purgeSubjectLocked removes every entry for a subject. The caller
-// holds c.mu.
+// purgeSubjectLocked removes every entry and in-flight call for a
+// subject. The caller holds c.mu.
 func (c *Cache) purgeSubjectLocked(subject string) {
+	c.dropLocked(func(k Key) bool { return k.SubjectKey == subject })
+}
+
+// dropLocked removes the entries that match, and discards the in-flight
+// calls that match so that their results are not stored and new callers
+// do not join them. The caller holds c.mu.
+func (c *Cache) dropLocked(match func(Key) bool) {
 	for k := range c.entries {
-		if k.SubjectKey == subject {
+		if match(k) {
 			delete(c.entries, k)
+		}
+	}
+	for k, f := range c.flights {
+		if match(k) {
+			f.discarded = true
+			delete(c.flights, k)
 		}
 	}
 }
@@ -231,27 +235,17 @@ func (c *Cache) PurgeSubject(subject string) {
 	c.mu.Unlock()
 }
 
-// DropBroker removes the broker's entries and discards its in-flight results.
+// DropBroker removes the broker's entries and discards its in-flight calls.
 func (c *Cache) DropBroker(name string) {
 	c.mu.Lock()
-	c.brokGen[name]++
-	for k := range c.entries {
-		if k.Broker == name {
-			delete(c.entries, k)
-		}
-	}
+	c.dropLocked(func(k Key) bool { return k.Broker == name })
 	c.mu.Unlock()
 }
 
-// DropName removes the entries of one secret and discards its in-flight results.
+// DropName removes the entries of one secret and discards its in-flight calls.
 func (c *Cache) DropName(broker, name string) {
 	c.mu.Lock()
-	c.nameGen[nameKey{broker, name}]++
-	for k := range c.entries {
-		if k.Broker == broker && k.Name == name {
-			delete(c.entries, k)
-		}
-	}
+	c.dropLocked(func(k Key) bool { return k.Broker == broker && k.Name == name })
 	c.mu.Unlock()
 }
 

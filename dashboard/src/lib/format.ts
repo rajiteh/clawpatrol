@@ -143,7 +143,8 @@ export function sourceLabel(i: {
 }
 
 // sourceStatus is the status line for a credential that reads a
-// Kubernetes Secret, or "" for other credentials.
+// Kubernetes Secret or gets its value from a broker, or "" for other
+// credentials.
 export function sourceStatus(
   i: {
     source?: {

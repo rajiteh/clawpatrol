@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"log"
 	"maps"
 )
 
@@ -36,7 +37,10 @@ func peerIdentityFromEnrollment(a enrollmentAuthorizer, id enrollmentIdentity) p
 func peerIdentityFromPeer(p enrolledPeer) peerIdentity {
 	var meta map[string]string
 	if p.MetadataJSON != "" {
-		_ = json.Unmarshal([]byte(p.MetadataJSON), &meta)
+		if err := json.Unmarshal([]byte(p.MetadataJSON), &meta); err != nil {
+			log.Printf("enrollment: peer %s subject %s: ERROR: cannot read metadata_json: %v; the peer has no metadata", p.PeerIP, p.SubjectKey, err)
+			meta = nil
+		}
 	}
 	return peerIdentity{
 		AuthorizerType: p.AuthorizerType,
