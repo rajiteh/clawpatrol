@@ -369,7 +369,7 @@ func TestNewClientValidation(t *testing.T) {
 }
 
 func TestValidateURL(t *testing.T) {
-	bad := []string{"", "x", "ftp://h", "https://", "https://u:p@h/", "https://h/?q=1", "https://h/#f", "mailto:a@b", "http://h/"}
+	bad := []string{"", "x", "ftp://h", "https://", "https://:8443/", "https://u:p@h/", "https://h/?q=1", "https://h/#f", "mailto:a@b", "http://h/"}
 	for _, u := range bad {
 		if ValidateURL(u, false) == nil {
 			t.Errorf("%q must fail", u)
@@ -380,5 +380,35 @@ func TestValidateURL(t *testing.T) {
 	}
 	if ValidateURL("ftp://h", true) == nil {
 		t.Fatal("ftp must fail")
+	}
+}
+
+func TestCleanMessage(t *testing.T) {
+	cases := map[string]string{
+		"a\x1b[31mb\x00c": "a[31mbc",
+		"  \t\x07  ":      "",
+		"ok\u0085x":       "okx",
+	}
+	for in, want := range cases {
+		if got := cleanMessage(in); got != want {
+			t.Errorf("cleanMessage(%q) = %q, want %q", in, got, want)
+		}
+	}
+	r := newRig(t, 403, `{"schema_version":1,"error":"not_connected","message":"\u001b\t"}`)
+	_, err := r.c.Grant(context.Background(), baseReq, "")
+	var ref *Refusal
+	if !errors.As(err, &ref) || ref.Message != CodeNotConnected {
+		t.Fatalf("%v %+v", err, ref)
+	}
+}
+
+func TestTokenErrorHidesPath(t *testing.T) {
+	r := newRig(t, 200, `{}`)
+	missing := filepath.Join(t.TempDir(), "secret-token-path")
+	r.c.tokenFile = missing
+	_, err := r.c.Grant(context.Background(), baseReq, "")
+	if !errors.Is(err, ErrUnavailable) || strings.Contains(err.Error(), "secret-token-path") ||
+		!strings.Contains(err.Error(), "does not exist") {
+		t.Fatalf("err = %v", err)
 	}
 }

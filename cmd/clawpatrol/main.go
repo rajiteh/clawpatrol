@@ -3970,7 +3970,7 @@ func runGateway(args []string) {
 	g.k8sSecrets = newK8sSecretSource(func() (k8sSecretGetter, error) { return g.sharedK8sClient() })
 	g.k8sSecrets.onChange = g.verifyK8sCredential
 	g.k8sSecrets.SetPolicy(policy, cfg.KubernetesSecretsRefresh())
-	g.secrets = newGatewaySecretStore(db, oauthReg, g.k8sSecrets)
+	g.secrets = newGatewaySecretStore(db, oauthReg, g.k8sSecrets, g.credentialIsBrokered)
 	warnShadowedCredentialSecrets(db, g.k8sSecrets, policy)
 	go g.k8sSecrets.Run(context.Background())
 	g.hitl.asyncGrantResolver = g.resolveAsyncHITLGrant
@@ -3982,9 +3982,6 @@ func runGateway(args []string) {
 	g.tunnels.SetPolicy(context.Background(), policy)
 	g.brokers = newBrokerSource(g.onboard.PeerIdentityForIP)
 	g.brokers.SetPolicy(policy)
-	if s, ok := g.secrets.(*gatewaySecretStore); ok {
-		s.brokered = g.credentialIsBrokered
-	}
 	go g.brokers.Run(context.Background())
 	// Sweep tunnel pods orphaned by a previous daemon lifetime (a
 	// SIGKILL / OOM / panic skips the SIGTERM-driven CloseAll). Runs in

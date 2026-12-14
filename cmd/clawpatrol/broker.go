@@ -354,8 +354,8 @@ func (s *brokerSource) Secret(ctx context.Context, pip, profile string, cred *co
 		}
 		return runtime.Secret{}, brokerResult{Class: brokerClassUnavailable, Cached: res.Cached}
 	}
-	// The entry can come from a call made for another credential with the
-	// same key, so check the slots of this credential again.
+	// The cached grant is as the broker sent it, so trim it to the slots
+	// of this credential on every read.
 	grant, missing, _ := checkBrokerSlots(grant, bc.Slots)
 	if missing != nil {
 		s.noteMissingSlot(st.name, credName, bc.Name, *missing)
@@ -369,18 +369,18 @@ func (s *brokerSource) Secret(ctx context.Context, pip, profile string, cred *co
 func (s *brokerSource) fetch(ctx context.Context, st *brokerState, bc brokeredCredential, credName string, req broker.Request, pip, requestID string, refresh bool) (broker.Grant, error) {
 	start := time.Now()
 	grant, err := st.client.Grant(ctx, req, requestID)
-	// Keep the audit fields for the log line: a grant with a missing slot
-	// is reset below, and that line is the one to match with the broker's
-	// own record.
+	// The grant is cached as the broker sent it. Each read trims it to
+	// the slots of the credential that reads it (see Secret), so the
+	// cached value does not depend on which credential made the call or
+	// on the policy that the call started under. The check here only
+	// classifies and logs the call.
 	subject, auditID := grant.Subject, grant.AuditID
 	var received []string
 	if err == nil {
 		received = grantSlotNames(grant)
-		var missing *string
-		var dropped []string
-		grant, missing, dropped = checkBrokerSlots(grant, bc.Slots)
+		_, missing, dropped := checkBrokerSlots(grant, bc.Slots)
 		if len(dropped) > 0 {
-			log.Printf("broker %s: credential %s connector %s: dropped undeclared slots %s", st.name, credName, bc.Name, strings.Join(dropped, ","))
+			log.Printf("broker %s: credential %s connector %s: grant has undeclared slots %s; they are not injected", st.name, credName, bc.Name, strings.Join(dropped, ","))
 		}
 		if missing != nil {
 			s.noteMissingSlot(st.name, credName, bc.Name, *missing)
@@ -481,9 +481,14 @@ func checkBrokerSlots(g broker.Grant, slots []string) (broker.Grant, *string, []
 }
 
 // statsLocked returns the stats of a broker and creates them on first
-// use. The Locked suffix means that the caller must hold s.mu for
-// writing.
+// use. It returns nil for a broker that the current state does not
+// have, so a call that finishes after a reload removed its broker does
+// not create stats that nothing removes. The Locked suffix means that
+// the caller must hold s.mu for writing.
 func (s *brokerSource) statsLocked(name string) *brokerStats {
+	if _, ok := s.brokers[name]; !ok {
+		return nil
+	}
 	st := s.stats[name]
 	if st == nil {
 		st = &brokerStats{LastResult: map[string]time.Time{}}
@@ -499,6 +504,9 @@ func (s *brokerSource) noteResult(name, class string, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	st := s.statsLocked(name)
+	if st == nil {
+		return
+	}
 	st.LastResult[class] = now
 	if class == brokerClassUnavailable && err != nil {
 		st.LastErrorAt = now
@@ -515,7 +523,9 @@ func (s *brokerSource) noteMissingSlot(name, credName, connector, slot string) {
 	}
 	log.Printf("broker %s: ERROR: credential %s connector %s: grant has no slot %s", name, credName, connector, label)
 	s.mu.Lock()
-	s.statsLocked(name).LastMissingSlot = label
+	if st := s.statsLocked(name); st != nil {
+		st.LastMissingSlot = label
+	}
 	s.mu.Unlock()
 }
 

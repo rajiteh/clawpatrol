@@ -2028,6 +2028,11 @@ func (w *webMux) apiOAuthDevicePoll(rw http.ResponseWriter, r *http.Request) {
 		http.Error(rw, "unknown state (expired)", 400)
 		return
 	}
+	// A flow started before a reload made the credential brokered.
+	if bs, ok := w.g.brokers.Status(w.g.policy.Load(), sess.id); ok {
+		http.Error(rw, brokeredStoreError(bs.Ref), http.StatusConflict)
+		return
+	}
 	// Dispatch by integration's flow type. openai_device uses the
 	// codex deviceauth/token endpoint shape (JSON body, returns
 	// authorization_code + code_verifier instead of a token); the
