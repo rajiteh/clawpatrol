@@ -41,10 +41,11 @@ spec:
               readOnly: true
             - name: state
               mountPath: /opt/clawpatrol
-            # Token for the grant calls of a `broker` block (token_file).
-            - name: broker-token
-              mountPath: /var/run/secrets/clawpatrol/broker
-              readOnly: true
+            # To use a `broker` block, uncomment this mount and the
+            # broker-token volume below. token_file reads the token here.
+            # - name: broker-token
+            #   mountPath: /var/run/secrets/clawpatrol/broker
+            #   readOnly: true
       volumes:
         - name: config
           configMap:
@@ -52,13 +53,13 @@ spec:
         # A ServiceAccount token for the broker, with the audience that the
         # broker checks. The kubelet rotates the file; the gateway reads it
         # again for each call.
-        - name: broker-token
-          projected:
-            sources:
-              - serviceAccountToken:
-                  audience: grant-broker
-                  expirationSeconds: 600
-                  path: token
+        # - name: broker-token
+        #   projected:
+        #     sources:
+        #       - serviceAccountToken:
+        #           audience: grant-broker
+        #           expirationSeconds: 600
+        #           path: token
   volumeClaimTemplates:
     - metadata:
         name: state

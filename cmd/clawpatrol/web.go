@@ -1316,7 +1316,7 @@ func (w *webMux) apiCredentialsSet(rw http.ResponseWriter, r *http.Request) {
 	// the request path never reads the store for it. A stored value would
 	// be unused, so refuse it. The dashboard hides the form; this guards
 	// direct API calls.
-	if bs, ok := w.g.brokers.Status(body.ID); ok {
+	if bs, ok := w.g.brokers.Status(policy, body.ID); ok {
 		http.Error(rw, brokeredStoreError(bs.Ref), http.StatusConflict)
 		return
 	}
@@ -1484,7 +1484,7 @@ func (w *webMux) apiCredentialsClear(rw http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// A brokered credential has no stored value to clear (see apiCredentialsSet).
-	if bs, ok := w.g.brokers.Status(body.ID); ok {
+	if bs, ok := w.g.brokers.Status(w.g.policy.Load(), body.ID); ok {
 		http.Error(rw, brokeredStoreError(bs.Ref), http.StatusConflict)
 		return
 	}
