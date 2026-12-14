@@ -237,6 +237,92 @@ func TestK8sSecretSourceReload(t *testing.T) {
 	}
 }
 
+func TestK8sSecretSourceRebindRunsOnChange(t *testing.T) {
+	f := newFakeSecretGetter()
+	f.set("gw", "github", "1", map[string]string{"token": "one", "alt": "two"})
+	f.set("other", "corp-tls", "1", map[string]string{"tls.crt": "C"})
+	s := newTestK8sSource(f)
+	var changed []string
+	s.onChange = func(c string) { changed = append(changed, c) }
+	s.SetPolicy(k8sTestPolicy(), 0)
+	s.scan(context.Background())
+	<-s.wake
+
+	// Same Secrets, same resource versions. "github" reads another key
+	// and "late" is a new credential on an already-fetched Secret.
+	next := k8sTestPolicy()
+	next.Credentials["github"] = k8sCred(
+		[]config.SecretSlot{{Label: "Bearer token"}},
+		&config.CredentialSecretRef{Source: "kubernetes", Name: "github", Key: "alt"},
+	)
+	next.Credentials["late"] = k8sCred(
+		[]config.SecretSlot{{Label: "Bearer token"}},
+		&config.CredentialSecretRef{Source: "kubernetes", Name: "github", Key: "token"},
+	)
+	changed = nil
+	s.SetPolicy(next, 0)
+	select {
+	case <-s.wake:
+	default:
+		t.Fatalf("rebind did not wake the refresher")
+	}
+	if len(changed) != 0 {
+		t.Fatalf("onChange ran in SetPolicy: %v", changed)
+	}
+	s.scan(context.Background())
+	if strings.Join(changed, ",") != "github,late" {
+		t.Fatalf("changes after rebind = %v, want [github late]", changed)
+	}
+	if sec, _ := s.Get("github"); string(sec.Bytes) != "two" {
+		t.Fatalf("github = %q, want the alt key", sec.Bytes)
+	}
+
+	changed = nil
+	s.SetPolicy(next, 0)
+	s.scan(context.Background())
+	if len(changed) != 0 {
+		t.Fatalf("same policy again: changes = %v", changed)
+	}
+}
+
+func TestK8sCredentialVerifiedOnRebind(t *testing.T) {
+	db, err := OpenDB(filepath.Join(t.TempDir(), "state.db"))
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	oldCred := &testVerifyingCredential{slots: []config.SecretSlot{{Label: "Token"}}}
+	newCred := &testVerifyingCredential{slots: []config.SecretSlot{{Label: "Token"}}, err: &runtime.CredentialRejectedError{Reason: "invalid_auth"}}
+	policy := func(cred *testVerifyingCredential, key string) *config.CompiledPolicy {
+		return &config.CompiledPolicy{Credentials: map[string]*config.Entity{
+			"slack": {Body: cred, Framework: config.FrameworkAttrs{Secret: &config.CredentialSecretRef{Source: "kubernetes", Name: "slack", Key: key}}},
+		}}
+	}
+	f := newFakeSecretGetter()
+	f.set("gw", "slack", "1", map[string]string{"old": "xoxb-old", "new": "xoxb-new"})
+	g := &Gateway{db: db}
+	g.policy.Store(policy(oldCred, "old"))
+	g.k8sSecrets = newTestK8sSource(f)
+	g.k8sSecrets.onChange = g.verifyK8sCredential
+	g.k8sSecrets.SetPolicy(policy(oldCred, "old"), 0)
+	g.k8sSecrets.scan(context.Background())
+	if v, ok := getCredentialVerification(db, "slack"); !ok || v.Status != "ok" {
+		t.Fatalf("first verification = %+v ok=%v", v, ok)
+	}
+
+	// The reload sets the bindings before it stores the policy. A scan
+	// in that window must verify with the new credential.
+	g.k8sSecrets.SetPolicy(policy(newCred, "new"), 0)
+	g.k8sSecrets.scan(context.Background())
+	if string(newCred.seen.Bytes) != "xoxb-new" {
+		t.Fatalf("new verifier saw %q", newCred.seen.Bytes)
+	}
+	v, ok := getCredentialVerification(db, "slack")
+	if !ok || v.Status != "failed" || v.Error != "invalid_auth" {
+		t.Fatalf("verification after rebind = %+v ok=%v", v, ok)
+	}
+}
+
 func TestK8sSecretSourceReady(t *testing.T) {
 	f := newFakeSecretGetter()
 	s := newTestK8sSource(f)

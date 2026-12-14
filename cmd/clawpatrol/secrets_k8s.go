@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -145,8 +146,13 @@ type k8sSecretSource struct {
 
 	mu       sync.RWMutex
 	interval time.Duration
+	// policy is the policy that set bindings.
+	policy   *config.CompiledPolicy
 	bindings map[string]k8sCredBinding
 	entries  map[k8sSecretKey]*k8sSecretEntry
+	// rebound lists credentials whose binding changed to a fetched
+	// Secret. The next scan runs onChange for them.
+	rebound map[string]bool
 	// ready is set once every referenced Secret has a definite result. It
 	// does not go back to false.
 	ready bool
@@ -161,6 +167,7 @@ func newK8sSecretSource(client func() (k8sSecretGetter, error)) *k8sSecretSource
 		interval:  config.KubernetesSecretsDefaultRefresh,
 		bindings:  map[string]k8sCredBinding{},
 		entries:   map[k8sSecretKey]*k8sSecretEntry{},
+		rebound:   map[string]bool{},
 		wake:      make(chan struct{}, 1),
 	}
 }
@@ -249,6 +256,8 @@ func checkK8sSecretsEnv(policy *config.CompiledPolicy) error {
 
 // SetPolicy replaces the set of referenced Secrets. New Secrets are
 // fetched at once. Secrets that no credential references are dropped.
+// A credential that changes to a fetched Secret, or to other keys, is
+// verified again in the next scan.
 func (s *k8sSecretSource) SetPolicy(policy *config.CompiledPolicy, interval time.Duration) {
 	defaultNS := ""
 	if _, needsNS := policyUsesK8sSecrets(policy); needsNS {
@@ -263,9 +272,19 @@ func (s *k8sSecretSource) SetPolicy(policy *config.CompiledPolicy, interval time
 	if interval > 0 {
 		s.interval = interval
 	}
+	for cred, b := range bindings {
+		old, ok := s.bindings[cred]
+		if ok && old.Secret == b.Secret && slices.Equal(old.Slots, b.Slots) {
+			continue
+		}
+		if e := s.entries[b.Secret]; e != nil && e.fetched {
+			s.rebound[cred] = true
+		}
+	}
+	s.policy = policy
 	s.bindings = bindings
 	keep := map[k8sSecretKey]bool{}
-	added := false
+	added := len(s.rebound) > 0
 	for _, b := range bindings {
 		keep[b.Secret] = true
 		if _, ok := s.entries[b.Secret]; !ok {
@@ -471,13 +490,37 @@ func (s *k8sSecretSource) scan(ctx context.Context) {
 			log.Printf("k8s secrets: first scan complete (%d secrets)", len(s.entries))
 		}
 	}
+	var rebound []string
+	for cred := range s.rebound {
+		if _, ok := s.bindings[cred]; ok {
+			rebound = append(rebound, cred)
+		}
+	}
+	clear(s.rebound)
 	s.mu.Unlock()
-	if s.onChange == nil || len(changed) == 0 {
+	if s.onChange == nil {
 		return
 	}
-	for _, cred := range s.credentialsFor(changed) {
+	creds := s.credentialsFor(changed)
+	for _, cred := range rebound {
+		if !slices.Contains(creds, cred) {
+			creds = append(creds, cred)
+		}
+	}
+	sort.Strings(creds)
+	for _, cred := range creds {
 		s.onChange(cred)
 	}
+}
+
+// Policy returns the policy of the current bindings.
+func (s *k8sSecretSource) Policy() *config.CompiledPolicy {
+	if s == nil {
+		return nil
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.policy
 }
 
 // record stores one fetch result and reports whether the value changed.
@@ -562,7 +605,9 @@ func (s *k8sSecretSource) credentialsForLocked(k k8sSecretKey) []string {
 // Kubernetes Secret value changes, and stores the result as a dashboard
 // save does.
 func (g *Gateway) verifyK8sCredential(name string) {
-	policy := g.policy.Load()
+	// A reload sets the bindings before it stores g.policy. Use the
+	// policy that matches the value.
+	policy := g.k8sSecrets.Policy()
 	if policy == nil || g.db == nil {
 		return
 	}
