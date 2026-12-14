@@ -544,6 +544,18 @@ func (g *Gateway) registerEnrolledPeer(ctx context.Context, cfg *config.Gateway,
 			if err := deletePeerAPITokensForIP(g.db, peerIP); err != nil {
 				log.Printf("enrollment: rollback peer api tokens for %s: %v", peerIP, err)
 			}
+			if reuseIP != "" {
+				// The revoke removed the old enrollment of this subject too.
+				// Forget its identity so a later owner of the IP is not seen
+				// as this subject.
+				g.brokers.PurgeSubject(identity.SubjectKey)
+				if g.onboard != nil {
+					g.onboard.ForgetIP(peerIP)
+				}
+				if g.agents != nil {
+					g.agents.Delete(peerIP)
+				}
+			}
 		}
 	}()
 

@@ -28,7 +28,7 @@ func (f *fakeClock) Advance(d time.Duration) {
 }
 
 var (
-	key = Key{"b", "n", "pod1", ""}
+	key = Key{"b", "n", "pod1", "", 0}
 	set = Settings{MaxTTL: time.Hour, RefusalTTL: 5 * time.Second, RefreshAfter: 0.75}
 	bg  = context.Background()
 )
@@ -267,12 +267,12 @@ func TestUnavailableNotStored(t *testing.T) {
 func TestPeerGonePurges(t *testing.T) {
 	c, _ := newTestCache()
 	var n atomic.Int32
-	k2 := Key{"other", "n2", "pod1", ""}
-	k3 := Key{"b", "n", "pod2", ""}
+	k2 := Key{"other", "n2", "pod1", "", 0}
+	k3 := Key{"b", "n", "pod2", "", 0}
 	for _, k := range []Key{key, k2, k3} {
 		_, _, _ = c.Get(bg, k, set, okFetch("v", time.Minute, &n))
 	}
-	k4 := Key{"b", "n4", "pod1", ""}
+	k4 := Key{"b", "n4", "pod1", "", 0}
 	_, _, err := c.Get(bg, k4, set, failFetch(&Refusal{Code: CodePeerGone}, &n))
 	var r *Refusal
 	if !errors.As(err, &r) {
@@ -290,7 +290,7 @@ func TestPurgeSubject(t *testing.T) {
 	c, _ := newTestCache()
 	var n atomic.Int32
 	_, _, _ = c.Get(bg, key, set, okFetch("v", time.Minute, &n))
-	_, _, _ = c.Get(bg, Key{"b", "n", "pod2", ""}, set, okFetch("v", time.Minute, &n))
+	_, _, _ = c.Get(bg, Key{"b", "n", "pod2", "", 0}, set, okFetch("v", time.Minute, &n))
 	c.PurgeSubject("pod1")
 	if c.Len("b") != 1 {
 		t.Fatal(c.Len("b"))
@@ -301,7 +301,7 @@ func TestDropBroker(t *testing.T) {
 	c, _ := newTestCache()
 	var n atomic.Int32
 	_, _, _ = c.Get(bg, key, set, okFetch("v", time.Minute, &n))
-	_, _, _ = c.Get(bg, Key{"keep", "n", "pod1", ""}, set, okFetch("v", time.Minute, &n))
+	_, _, _ = c.Get(bg, Key{"keep", "n", "pod1", "", 0}, set, okFetch("v", time.Minute, &n))
 	c.DropBroker("b")
 	if c.Len("b") != 0 || c.Len("keep") != 1 {
 		t.Fatal("DropBroker")
@@ -331,7 +331,7 @@ func TestDropName(t *testing.T) {
 	c, _ := newTestCache()
 	var n atomic.Int32
 	_, _, _ = c.Get(bg, key, set, okFetch("v", time.Minute, &n))
-	_, _, _ = c.Get(bg, Key{"b", "n2", "pod1", ""}, set, okFetch("v", time.Minute, &n))
+	_, _, _ = c.Get(bg, Key{"b", "n2", "pod1", "", 0}, set, okFetch("v", time.Minute, &n))
 	c.DropName("b", "n")
 	if c.Len("b") != 1 {
 		t.Fatal(c.Len("b"))
@@ -374,8 +374,8 @@ func TestSweep(t *testing.T) {
 	c, fc := newTestCache()
 	var n atomic.Int32
 	_, _, _ = c.Get(bg, key, set, okFetch("v", 10*time.Second, &n))
-	_, _, _ = c.Get(bg, Key{"b", "long", "pod1", ""}, set, okFetch("v", time.Minute, &n))
-	_, _, _ = c.Get(bg, Key{"b", "ref", "pod1", ""}, set, failFetch(&Refusal{Code: CodeDenied}, &n))
+	_, _, _ = c.Get(bg, Key{"b", "long", "pod1", "", 0}, set, okFetch("v", time.Minute, &n))
+	_, _, _ = c.Get(bg, Key{"b", "ref", "pod1", "", 0}, set, failFetch(&Refusal{Code: CodeDenied}, &n))
 	fc.Advance(11 * time.Second)
 	c.Sweep()
 	c.mu.Lock()
@@ -553,8 +553,8 @@ func TestSweepRecordsCounts(t *testing.T) {
 	}
 	var n atomic.Int32
 	_, _, _ = c.Get(bg, key, set, okFetch("v", time.Minute, &n))
-	_, _, _ = c.Get(bg, Key{"b", "n2", "pod1", ""}, set, okFetch("v", time.Hour, &n))
-	_, _, _ = c.Get(bg, Key{"b", "n3", "pod1", ""}, set, failFetch(&Refusal{Code: CodeDenied}, &n))
+	_, _, _ = c.Get(bg, Key{"b", "n2", "pod1", "", 0}, set, okFetch("v", time.Hour, &n))
+	_, _, _ = c.Get(bg, Key{"b", "n3", "pod1", "", 0}, set, failFetch(&Refusal{Code: CodeDenied}, &n))
 	c.Sweep()
 	if got, at := c.Held("b"); got != 2 || !at.Equal(fc.Now()) {
 		t.Fatalf("held = %d at %s, want 2 grants (no refusal) at the sweep time", got, at)
