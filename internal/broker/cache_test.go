@@ -35,7 +35,9 @@ var (
 
 func newTestCache() (*Cache, *fakeClock) {
 	fc := &fakeClock{t: time.Unix(1_700_000_000, 0)}
-	return NewCache(fc.Now), fc
+	c := NewCache(fc.Now)
+	c.jitter = func(d time.Duration) time.Duration { return d }
+	return c, fc
 }
 
 func grantOf(v string, ttl time.Duration) Grant { return Grant{Value: []byte(v), TTL: ttl} }
@@ -478,5 +480,88 @@ func TestPurgeDiscardsLateResult(t *testing.T) {
 	<-done
 	if n := c.Len(key.Broker); n != 0 {
 		t.Fatalf("purged subject has %d entries after a late result", n)
+	}
+}
+
+func TestBackoff(t *testing.T) {
+	for _, tc := range []struct {
+		n    int
+		left time.Duration
+		want time.Duration
+	}{
+		{1, time.Hour, time.Second},
+		{2, time.Hour, 2 * time.Second},
+		{5, time.Hour, 16 * time.Second},
+		{6, time.Hour, 30 * time.Second},
+		{60, time.Hour, 30 * time.Second},
+		{4, 10 * time.Second, 5 * time.Second}, // half of the time left
+		{1, -time.Second, 0},
+	} {
+		if got := backoff(tc.n, tc.left); got != tc.want {
+			t.Errorf("backoff(%d, %s) = %s, want %s", tc.n, tc.left, got, tc.want)
+		}
+	}
+	for range 100 {
+		if d := jitter20(10 * time.Second); d < 8*time.Second || d > 12*time.Second {
+			t.Fatalf("jitter20(10s) = %s, want within 20%%", d)
+		}
+	}
+}
+
+// After a failed refresh, hits serve the held grant and do not start a
+// new refresh until the backoff has passed.
+func TestRefreshBacksOffAfterFailure(t *testing.T) {
+	var n atomic.Int32
+	down := failFetch(fmt.Errorf("%w: down", ErrUnavailable), &n)
+	c, fc := primeAndRefresh(t, down) // one failed refresh, 80s into a 100s grant
+	refreshes := func() int32 { return n.Load() }
+	waitIdle := func() {
+		eventually(t, func() bool {
+			c.mu.Lock()
+			defer c.mu.Unlock()
+			return !c.entries[key].refreshing
+		})
+	}
+	for range 5 {
+		if g, _, err := c.Get(bg, key, set, down); err != nil || string(g.Value) != "v1" {
+			t.Fatal(g, err)
+		}
+	}
+	if refreshes() != 1 {
+		t.Fatalf("refreshes during backoff = %d, want 1", refreshes())
+	}
+	fc.Advance(time.Second)
+	_, _, _ = c.Get(bg, key, set, down)
+	eventually(t, func() bool { return refreshes() == 2 })
+	waitIdle()
+	// The second failure waits 2s.
+	fc.Advance(time.Second)
+	_, _, _ = c.Get(bg, key, set, down)
+	if refreshes() != 2 {
+		t.Fatalf("refreshed 1s after the second failure")
+	}
+	fc.Advance(time.Second)
+	_, _, _ = c.Get(bg, key, set, down)
+	eventually(t, func() bool { return refreshes() == 3 })
+}
+
+// Sweep records the grants held for each broker; Held reads them.
+func TestSweepRecordsCounts(t *testing.T) {
+	c, fc := newTestCache()
+	if n, at := c.Held("b"); n != 0 || !at.IsZero() {
+		t.Fatalf("before the first sweep: %d at %s", n, at)
+	}
+	var n atomic.Int32
+	_, _, _ = c.Get(bg, key, set, okFetch("v", time.Minute, &n))
+	_, _, _ = c.Get(bg, Key{"b", "n2", "pod1", ""}, set, okFetch("v", time.Hour, &n))
+	_, _, _ = c.Get(bg, Key{"b", "n3", "pod1", ""}, set, failFetch(&Refusal{Code: CodeDenied}, &n))
+	c.Sweep()
+	if got, at := c.Held("b"); got != 2 || !at.Equal(fc.Now()) {
+		t.Fatalf("held = %d at %s, want 2 grants (no refusal) at the sweep time", got, at)
+	}
+	fc.Advance(2 * time.Minute) // the 1-minute grant expires
+	c.Sweep()
+	if got, _ := c.Held("b"); got != 1 {
+		t.Fatalf("held after expiry = %d, want 1", got)
 	}
 }

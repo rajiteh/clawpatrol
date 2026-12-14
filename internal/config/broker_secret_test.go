@@ -135,3 +135,30 @@ func TestBrokerSecretEmit(t *testing.T) {
 		}
 	}
 }
+
+func brokeredCredNamed(typ, name string) string {
+	return fmt.Sprintf(`credential %q %q {
+  endpoint = https.github
+  secret "broker" {
+    via  = webhook_broker.delegated
+    name = "conn"
+  }
+}
+`, typ, name)
+}
+
+// Credentials that read one secret of one broker declare the same slots.
+func TestBrokerSecretSameSlots(t *testing.T) {
+	allowBrokerTestTypes(t, "broker_test_abc")
+	_, diags := loadStr(t, secretRefGateway+brokerTestBlock+
+		brokeredCredNamed("bearer_token", "one")+brokeredCredNamed("bearer_token", "two"))
+	if diags.HasErrors() {
+		t.Fatalf("same slots: unexpected errors: %s", errorText(diags))
+	}
+	_, diags = loadStr(t, secretRefGateway+brokerTestBlock+
+		brokeredCredNamed("bearer_token", "one")+brokeredCredNamed("broker_test_abc", "two"))
+	want := `Brokered credentials "one" and "two" read secret "conn" with different slots`
+	if got := errorText(diags); !strings.Contains(got, want) || !strings.Contains(got, "[(unnamed), a, b]") {
+		t.Fatalf("errors = %q, want %q with the slot lists", got, want)
+	}
+}
