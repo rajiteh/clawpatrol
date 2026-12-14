@@ -32,6 +32,8 @@ Deno.test("brokerStatusLabel: entries, missing slot and client error", () => {
     brokerStatusLabel({ entries: 3, client_error: "bad ca_file" }),
     "broker client error: bad ca_file",
   );
+  const counted = brokerStatusLabel({ entries: 2, entries_at: Date.UTC(2026, 0, 2) });
+  if (!/^2 grants cached at \d\d:\d\d:\d\d\.\d\d\d$/.test(counted)) throw new Error(counted);
   const s = brokerStatusLabel({ entries: 2, last_result: { ok: Date.UTC(2026, 0, 2) } });
   if (!s.startsWith("2 grants cached · ok 2026-01-0")) throw new Error(s);
 });

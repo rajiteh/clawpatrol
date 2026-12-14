@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -34,7 +36,17 @@ type entry struct {
 	refusalExp time.Time
 	maxTTL     time.Duration // last Settings.MaxTTL seen, used by Sweep
 	refreshing bool
+	// refreshFails counts background refreshes that failed in a row, and
+	// nextRefresh is the earliest time of the next one (see backoff).
+	refreshFails int
+	nextRefresh  time.Time
 }
+
+// Bounds of the wait between failed background refreshes of one entry.
+const (
+	refreshBackoffFirst = time.Second
+	refreshBackoffCap   = 30 * time.Second
+)
 
 // flight is one grant call in progress. Callers for the same key wait on
 // done and then read grant and err.
@@ -51,6 +63,9 @@ type flight struct {
 // Cache holds grants and refusals in memory.
 type Cache struct {
 	now func() time.Time
+	// jitter spreads a backoff wait, so that the entries of many peers do
+	// not retry a failed broker at the same time. Tests replace it.
+	jitter func(time.Duration) time.Duration
 
 	// mu guards the maps below, for all keys. It is held only for map
 	// reads and writes, never during a grant call: fetch runs in its own
@@ -59,6 +74,9 @@ type Cache struct {
 	mu      sync.Mutex
 	entries map[Key]*entry
 	flights map[Key]*flight
+
+	// counts is the result of the last Sweep, read without mu.
+	counts atomic.Pointer[Counts]
 }
 
 // NewCache returns an empty cache. A nil now uses time.Now.
@@ -68,9 +86,26 @@ func NewCache(now func() time.Time) *Cache {
 	}
 	return &Cache{
 		now:     now,
+		jitter:  jitter20,
 		entries: map[Key]*entry{},
 		flights: map[Key]*flight{},
 	}
+}
+
+// jitter20 returns d changed by a random amount of up to 20% either way.
+func jitter20(d time.Duration) time.Duration {
+	return d + time.Duration((rand.Float64()*0.4-0.2)*float64(d))
+}
+
+// backoff returns the wait after the nth failed refresh in a row: 1s,
+// 2s, 4s and so on, at most 30s, and at most half the time that the held
+// grant has left, so that a few tries still happen before it expires.
+func backoff(n int, left time.Duration) time.Duration {
+	d := refreshBackoffCap
+	if n < 6 {
+		d = min(refreshBackoffFirst<<(n-1), refreshBackoffCap)
+	}
+	return max(min(d, left/2), 0)
 }
 
 // held returns how long a grant stays in the cache: its ttl_seconds,
@@ -111,7 +146,8 @@ func (c *Cache) Get(ctx context.Context, k Key, s Settings, fetch Fetch) (Grant,
 			if now.Before(expires) {
 				// Past refresh_after: serve the held grant now and start
 				// one background refresh, so the caller does not wait.
-				if !now.Before(refreshAt) && !e.refreshing {
+				// After a failed refresh, wait for the backoff.
+				if !now.Before(refreshAt) && !e.refreshing && !now.Before(e.nextRefresh) {
 					e.refreshing = true
 					go c.refresh(k, e, fetch, s)
 				}
@@ -163,8 +199,7 @@ func (c *Cache) run(k Key, f *flight, fetch Fetch, start time.Time, s Settings) 
 
 // refresh makes a background grant call for a held entry. A new grant or
 // a refusal replaces the entry. An unavailable result keeps the held
-// grant until it expires and clears refreshing, so the next hit tries
-// again.
+// grant until it expires, and the next refresh waits for the backoff.
 func (c *Cache) refresh(k Key, e *entry, fetch Fetch, s Settings) {
 	g, err := fetch(context.Background(), true)
 	c.mu.Lock()
@@ -180,7 +215,11 @@ func (c *Cache) refresh(k Key, e *entry, fetch Fetch, s Settings) {
 		c.store(k, g, err, c.now(), s)
 		return
 	}
+	now := c.now()
+	expires, _ := e.times(s.MaxTTL, s.RefreshAfter)
 	e.refreshing = false
+	e.refreshFails++
+	e.nextRefresh = now.Add(c.jitter(backoff(e.refreshFails, expires.Sub(now))))
 }
 
 // store records a fetch result. The caller holds c.mu.
@@ -249,11 +288,20 @@ func (c *Cache) DropName(broker, name string) {
 	c.mu.Unlock()
 }
 
-// Sweep removes expired entries.
+// Counts is the number of grants held for each broker at one time.
+type Counts struct {
+	ByBroker map[string]int
+	At       time.Time
+}
+
+// Sweep removes expired entries and records the grants that remain for
+// each broker. It already walks every entry, so the counts cost the
+// dashboard nothing.
 func (c *Cache) Sweep() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	now := c.now()
+	byBroker := map[string]int{}
 	for k, e := range c.entries {
 		if e.refusal != nil {
 			if !now.Before(e.refusalExp) {
@@ -263,12 +311,27 @@ func (c *Cache) Sweep() {
 		}
 		if exp, _ := e.times(e.maxTTL, 0); !now.Before(exp) {
 			delete(c.entries, k)
+			continue
 		}
+		byBroker[k.Broker]++
 	}
+	c.counts.Store(&Counts{ByBroker: byBroker, At: now})
 }
 
-// Run sweeps on a ticker until ctx is done.
+// Held returns the grants held for a broker at the last sweep, and the
+// time of that sweep. It does not take the cache lock. The time is zero
+// before the first sweep.
+func (c *Cache) Held(broker string) (int, time.Time) {
+	snap := c.counts.Load()
+	if snap == nil {
+		return 0, time.Time{}
+	}
+	return snap.ByBroker[broker], snap.At
+}
+
+// Run sweeps once, then on a ticker until ctx is done.
 func (c *Cache) Run(ctx context.Context, every time.Duration) {
+	c.Sweep()
 	t := time.NewTicker(every)
 	defer t.Stop()
 	for {
@@ -281,7 +344,9 @@ func (c *Cache) Run(ctx context.Context, every time.Duration) {
 	}
 }
 
-// Len returns the number of grant entries held for a broker.
+// Len returns the number of grant entries held for a broker, including
+// expired entries that no sweep has removed yet. It walks every entry
+// under the cache lock; the dashboard uses Held.
 func (c *Cache) Len(broker string) int {
 	c.mu.Lock()
 	defer c.mu.Unlock()

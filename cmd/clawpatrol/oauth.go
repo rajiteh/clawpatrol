@@ -1540,6 +1540,11 @@ func (w *webMux) apiOAuthExchange(rw http.ResponseWriter, r *http.Request) {
 		http.Error(rw, "unknown state (expired or stale)", 400)
 		return
 	}
+	// A flow started before a reload made the credential brokered.
+	if bs, ok := w.g.brokers.Status(w.g.policy.Load(), sess.id); ok {
+		http.Error(rw, brokeredStoreError(bs.Ref), http.StatusConflict)
+		return
+	}
 
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()

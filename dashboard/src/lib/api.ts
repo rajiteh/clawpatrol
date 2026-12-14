@@ -127,8 +127,10 @@ export type BrokerStatus = {
   type: string;
   // "<type>.<name>", for example "webhook_broker.agentcore".
   ref: string;
-  // Grants held in the cache for this broker.
+  // Grants held in the cache for this broker at the last sweep.
   entries: number;
+  // Unix ms of the cache sweep that counted entries.
+  entries_at?: number;
   // Time of the last result per class: ok, denied, not_connected,
   // peer_gone, unavailable.
   last_result?: Record<string, number>;

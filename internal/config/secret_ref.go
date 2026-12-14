@@ -3,7 +3,9 @@ package config
 import (
 	"fmt"
 	"regexp"
+	"slices"
 	"sort"
+	"strings"
 
 	"github.com/hashicorp/hcl/v2"
 	"github.com/hashicorp/hcl/v2/gohcl"
@@ -390,6 +392,64 @@ func validateProfileBrokeredCredentials(p *Policy) hcl.Diagnostics {
 		}
 	}
 	return diags
+}
+
+// validateBrokeredSecretSlots requires the credentials that read one
+// secret of one broker to declare the same slots. The gateway caches one
+// grant for each (broker, secret name, subject, profile) and checks it
+// against the slots of the credential that reads it; credentials with
+// different slots would make one of them fail on a grant shaped for the
+// other.
+func validateBrokeredSecretSlots(p *Policy) hcl.Diagnostics {
+	type secretKey struct{ via, name string }
+	type first struct {
+		cred  string
+		slots []string
+	}
+	seen := map[secretKey]first{}
+	names := make([]string, 0, len(p.Credentials))
+	for n := range p.Credentials {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	var diags hcl.Diagnostics
+	for _, cn := range names {
+		ent := p.Credentials[cn]
+		if ent == nil || !ent.Framework.Secret.IsBroker() {
+			continue
+		}
+		ref := ent.Framework.Secret
+		k := secretKey{ref.Via, ref.Name}
+		slots := slices.Clone(BrokerSlots(ent.Body))
+		sort.Strings(slots)
+		prev, ok := seen[k]
+		if !ok {
+			seen[k] = first{cn, slots}
+			continue
+		}
+		if !slices.Equal(prev.slots, slots) {
+			rng := ent.Symbol.Block.DefRange
+			diags = append(diags, &hcl.Diagnostic{
+				Severity: hcl.DiagError,
+				Summary:  fmt.Sprintf("Brokered credentials %q and %q read secret %q with different slots", prev.cred, cn, ref.Name),
+				Detail: fmt.Sprintf("Both credentials read secret %q through broker %q, but %q declares slots %s and %q declares slots %s. Credentials that read one secret must declare the same slots. Use another secret name for one of them.",
+					ref.Name, ref.Via, prev.cred, quoteSlots(prev.slots), cn, quoteSlots(slots)),
+				Subject: &rng,
+			})
+		}
+	}
+	return diags
+}
+
+func quoteSlots(slots []string) string {
+	q := make([]string, len(slots))
+	for i, s := range slots {
+		if s == "" {
+			s = "(unnamed)"
+		}
+		q[i] = s
+	}
+	return "[" + strings.Join(q, ", ") + "]"
 }
 
 func slotList(named map[string]bool) string {

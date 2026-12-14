@@ -172,6 +172,7 @@ export function sourceStatus(
 
 type BrokerStatusFields = {
   entries: number;
+  entries_at?: number;
   last_result?: Record<string, number>;
   last_error_at?: number;
   last_error?: string;
@@ -185,7 +186,8 @@ type BrokerStatusFields = {
 export function brokerStatusLabel(b: BrokerStatusFields | undefined): string {
   if (!b) return "no broker status";
   if (b.client_error) return "broker client error: " + b.client_error;
-  const parts = [b.entries + (b.entries === 1 ? " grant cached" : " grants cached")];
+  const held = b.entries + (b.entries === 1 ? " grant cached" : " grants cached");
+  const parts = [b.entries_at ? held + " at " + fmtTime(b.entries_at) : held];
   const results = Object.entries(b.last_result ?? {}).sort((x, y) => y[1] - x[1]);
   for (const [cls, t] of results) parts.push(cls + " " + fmtDateTime(t));
   if (b.last_error_at) {
