@@ -462,10 +462,8 @@ type Gateway struct {
 	// instances across endpoints; the dispatcher consults it from
 	// dialUpstream / ConnHandle.DialUpstream callbacks.
 	tunnels *TunnelManager
-	// podIndex maps enrolled peer IPs to pods. brokers serves brokered
-	// credentials for those pods.
-	podIndex *podIdentityIndex
-	brokers  *brokerSource
+	// brokers serves brokered credentials to enrolled peers.
+	brokers *brokerSource
 	// transports memoizes one http.Transport per endpoint. Avoids the
 	// per-request allocation + idle-conn-pool reset of the old path.
 	transports sync.Map // *config.CompiledEndpoint -> *http.Transport
@@ -3229,12 +3227,10 @@ func (g *Gateway) mitmHTTPSWithCertHost(c net.Conn, host, certHost string, ep *c
 			wsRewriter, wantsWS := cc.Credential.Body.(runtime.WebSocketCredentialRuntime)
 			var brokerSec *runtime.Secret
 			if cc.Credential.Framework.Secret.IsBroker() {
-				sec, res := g.brokers.Secret(req.Context(), pip, cc.Credential, ev.ID)
+				sec, res := g.brokers.Secret(req.Context(), pip, profile, cc.Credential, ev.ID)
 				setBrokerEventFields(&ev, res)
 				if res.refused() {
-					writeBrokerRefusal(tc, cc.Credential.Symbol.Name, res, &ev)
-					ev.Ms = time.Since(start).Milliseconds()
-					g.emitEnd(ev)
+					g.refuseBrokered(tc, req, cc.Credential.Symbol.Name, res, &ev, start, hitlRetryConsumedOperation, bufferedBody)
 					return
 				}
 				brokerSec = &sec
@@ -3983,8 +3979,7 @@ func runGateway(args []string) {
 	g.policy.Store(policy)
 	g.connIdx.Store(runtime.BuildConnIndex(policy))
 	g.tunnels.SetPolicy(context.Background(), policy)
-	g.podIndex = newPodIdentityIndex()
-	g.brokers = newBrokerSource(g.podIndex)
+	g.brokers = newBrokerSource(g.onboard.PeerIdentityForIP)
 	g.brokers.SetPolicy(policy)
 	if s, ok := g.secrets.(*gatewaySecretStore); ok {
 		s.brokered = g.brokers.Has

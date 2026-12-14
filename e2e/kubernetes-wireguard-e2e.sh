@@ -861,11 +861,13 @@ if [[ "${CHECK_BROKER}" == "1" ]]; then
     fail "the API server did not see the brokered token; agent got: $(broker_call | tail -3)"
   last="$(broker_last)"
   for want in "\"schema_version\":1" "\"broker\":\"e2e\"" "\"name\":\"e2e-apiserver\"" \
+    "\"type\":\"kubernetes_token_review\",\"name\":\"agents\"" \
+    "\"subject_key\":\"kubernetes:${AGENTS_NS}:${AGENT_UID}\"" \
     "\"pod_uid\":\"${AGENT_UID}\"" "\"pod_namespace\":\"${AGENTS_NS}\"" "\"pod_name\":\"${E2E_POD}\"" \
     "\"profile\":\"default\"" "\"credential\":\"${BROKER_CRED}\"" "\"grant-broker\""; do
     [[ "${last}" == *"${want}"* ]] || fail "grant request has no ${want}: ${last}"
   done
-  log "grant request names the agent pod, and the gateway token has audience grant-broker"
+  log "grant request names the authorizer, the subject and the agent pod, and the gateway token has audience grant-broker"
 
   broker_mode ok_extras "${TOKEN_B}"
   wait_until "gateway injects the value of a grant with extras and unknown fields" 15 broker_user_is secret-probe-b ||
@@ -878,7 +880,7 @@ if [[ "${CHECK_BROKER}" == "1" ]]; then
   gateway_log_has "credential ${BROKER_CRED} connector e2e-apiserver: grant has no slot value" ||
     fail "the gateway did not log the missing slot"
 
-  for refusal in denied not_connected pod_gone; do
+  for refusal in denied not_connected peer_gone; do
     broker_mode "${refusal}"
     wait_until "a ${refusal} refusal gives 403" 15 \
       broker_refused 403 "credential ${BROKER_CRED} refused (${refusal})" ||

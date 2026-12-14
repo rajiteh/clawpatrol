@@ -113,8 +113,7 @@ func TestBrokeredCredentialRejectsOAuthStart(t *testing.T) {
 	g := &Gateway{}
 	g.cfg.Store(gw)
 	g.policy.Store(policy)
-	g.podIndex = newPodIdentityIndex()
-	g.brokers = newBrokerSource(g.podIndex)
+	g.brokers = newBrokerSource(nil)
 	g.brokers.SetPolicy(policy)
 	w := &webMux{g: g}
 
