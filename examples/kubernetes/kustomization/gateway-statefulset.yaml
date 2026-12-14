@@ -28,6 +28,13 @@ spec:
             - name: wireguard
               containerPort: 51820
               protocol: UDP
+          # Not ready until every Kubernetes Secret that a credential
+          # references has been read once.
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            periodSeconds: 5
           volumeMounts:
             - name: config
               mountPath: /etc/clawpatrol
