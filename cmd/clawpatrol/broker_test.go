@@ -672,3 +672,35 @@ func TestBrokerStateBehindPolicy(t *testing.T) {
 		t.Fatalf("class = %q, grant calls = %d; want unavailable and no call", res.Class, h.granter.calls.Load())
 	}
 }
+
+// The cache holds the grant as the broker sent it; a read returns only
+// the slots of the reading credential.
+func TestBrokerCachesFullGrantTrimsOnRead(t *testing.T) {
+	h := newBrokerHarness(t, func(broker.Request) (broker.Grant, error) {
+		return broker.Grant{Value: []byte(brokerTestToken), Extras: map[string]string{"other": "x"}, TTL: time.Minute}, nil
+	})
+	h.enroll()
+	sec, res := h.g.brokers.Secret(context.Background(), brokerTestPeerIP, "default", h.policy.Credentials["owner"], "")
+	if res.refused() || string(sec.Bytes) != brokerTestToken || len(sec.Extras) != 0 {
+		t.Fatalf("secret = %q extras=%v res=%+v, want the value and no undeclared extras", sec.Bytes, sec.Extras, res)
+	}
+	key := broker.Key{Broker: "fake", Name: "conn", SubjectKey: brokerTestSubject, Profile: "default"}
+	g, cached, err := h.g.brokers.cache.Get(context.Background(), key, broker.Settings{MaxTTL: time.Minute, RefreshAfter: 1}, nil)
+	if err != nil || !cached.Cached || g.Extras["other"] != "x" {
+		t.Fatalf("cached grant = %+v cached=%t err=%v, want the full grant", g, cached.Cached, err)
+	}
+}
+
+// A call that finishes after its broker was removed creates no stats.
+func TestBrokerStatsSkipRemovedBroker(t *testing.T) {
+	h := newBrokerHarness(t, nil)
+	h.g.brokers.SetPolicy(nil)
+	h.g.brokers.noteResult("fake", brokerClassOK, nil)
+	h.g.brokers.noteMissingSlot("fake", "owner", "conn", "")
+	h.g.brokers.mu.RLock()
+	n := len(h.g.brokers.stats)
+	h.g.brokers.mu.RUnlock()
+	if n != 0 {
+		t.Fatalf("stats entries = %d, want 0 for a removed broker", n)
+	}
+}

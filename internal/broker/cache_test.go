@@ -565,3 +565,30 @@ func TestSweepRecordsCounts(t *testing.T) {
 		t.Fatalf("held after expiry = %d, want 1", got)
 	}
 }
+
+// A refreshed grant is timed from the start of the refresh call.
+func TestRefreshTimesGrantFromCallStart(t *testing.T) {
+	c, fc := newTestCache()
+	var n atomic.Int32
+	_, _, _ = c.Get(bg, key, set, okFetch("v1", 100*time.Second, &n))
+	fc.Advance(80 * time.Second)
+	slow := func(context.Context, bool) (Grant, error) {
+		fc.Advance(5 * time.Second) // the call takes 5s
+		return grantOf("v2", 100*time.Second), nil
+	}
+	_, _, _ = c.Get(bg, key, set, slow)
+	eventually(t, func() bool {
+		g, _, _ := c.Get(bg, key, set, nil)
+		return string(g.Value) == "v2"
+	})
+	// 100s after the call started (80s) is 180s; the clock is at 85s.
+	fc.Advance(95 * time.Second) // 180s
+	c.mu.Lock()
+	e := c.entries[key]
+	expires, _ := e.times(set.MaxTTL, set.RefreshAfter)
+	now := c.now()
+	c.mu.Unlock()
+	if now.Before(expires) {
+		t.Fatalf("grant expires at %s, after 100s from the call start (%s)", expires, now)
+	}
+}

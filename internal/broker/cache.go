@@ -201,6 +201,10 @@ func (c *Cache) run(k Key, f *flight, fetch Fetch, start time.Time, s Settings) 
 // a refusal replaces the entry. An unavailable result keeps the held
 // grant until it expires, and the next refresh waits for the backoff.
 func (c *Cache) refresh(k Key, e *entry, fetch Fetch, s Settings) {
+	// The grant's TTL counts from the broker's answer, which comes after
+	// the call starts; time it from the start, as run does, so the cache
+	// never holds it longer than the broker allowed.
+	start := c.now()
 	g, err := fetch(context.Background(), true)
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -212,7 +216,7 @@ func (c *Cache) refresh(k Key, e *entry, fetch Fetch, s Settings) {
 	var ref *Refusal
 	if err == nil || errors.As(err, &ref) {
 		delete(c.entries, k)
-		c.store(k, g, err, c.now(), s)
+		c.store(k, g, err, start, s)
 		return
 	}
 	now := c.now()

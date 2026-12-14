@@ -39,8 +39,8 @@ type gatewaySecretStore struct {
 	brokered func(string) bool
 }
 
-func newGatewaySecretStore(db *sql.DB, oauth *OAuthRegistry, k8s *k8sSecretSource) runtime.SecretStore {
-	return &gatewaySecretStore{db: db, oauth: oauth, env: runtime.EnvSecretStore{}, k8s: k8s}
+func newGatewaySecretStore(db *sql.DB, oauth *OAuthRegistry, k8s *k8sSecretSource, brokered func(string) bool) runtime.SecretStore {
+	return &gatewaySecretStore{db: db, oauth: oauth, env: runtime.EnvSecretStore{}, k8s: k8s, brokered: brokered}
 }
 
 // SetCredentialSlot upserts one slot row into credential_secrets,

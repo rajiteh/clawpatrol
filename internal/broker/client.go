@@ -11,12 +11,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"net/url"
 	"os"
 	"regexp"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -128,7 +130,7 @@ func ValidateURL(raw string, allowInsecure bool) error {
 		return err
 	}
 	schemeOK := u.Scheme == "https" || (allowInsecure && u.Scheme == "http")
-	if !schemeOK || u.Host == "" || u.Opaque != "" {
+	if !schemeOK || u.Hostname() == "" || u.Opaque != "" {
 		if allowInsecure {
 			return errors.New("URL must be an absolute HTTPS or HTTP URL")
 		}
@@ -208,7 +210,15 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 func (c *Client) token() (string, error) {
 	b, err := os.ReadFile(c.tokenFile)
 	if err != nil {
-		return "", unavailable("read token file: %v", errors.Unwrap(err))
+		// The error text holds the path; give a fixed reason instead.
+		switch {
+		case errors.Is(err, fs.ErrNotExist):
+			return "", unavailable("token file does not exist")
+		case errors.Is(err, fs.ErrPermission):
+			return "", unavailable("token file is not readable")
+		default:
+			return "", unavailable("cannot read token file")
+		}
 	}
 	t := strings.TrimSpace(string(b))
 	if t == "" {
@@ -342,14 +352,25 @@ func decodeRefusal(data []byte) error {
 	default:
 		code = CodeDenied
 	}
-	return &Refusal{Code: code, Message: cleanMessage(w.Message)}
+	msg := cleanMessage(w.Message)
+	if msg == "" {
+		msg = code
+	}
+	return &Refusal{Code: code, Message: msg}
 }
 
-// cleanMessage keeps the first line and at most 256 bytes on a UTF-8 boundary.
+// cleanMessage keeps the first line without control characters and at
+// most 256 bytes on a UTF-8 boundary.
 func cleanMessage(s string) string {
 	if i := strings.IndexAny(s, "\r\n"); i >= 0 {
 		s = s[:i]
 	}
+	s = strings.TrimSpace(strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return -1
+		}
+		return r
+	}, s))
 	if len(s) > maxMessageBytes {
 		s = s[:maxMessageBytes]
 		for len(s) > 0 && !utf8.ValidString(s) {
