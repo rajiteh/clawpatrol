@@ -132,4 +132,10 @@ func TestBrokeredCredentialRejectsOAuthStart(t *testing.T) {
 	if rr.Code != http.StatusConflict {
 		t.Fatalf("oauth exchange: status = %d, body = %s", rr.Code, rr.Body.String())
 	}
+	w.sessions = map[string]*oauthSession{"st": {id: "gh"}}
+	rr = httptest.NewRecorder()
+	w.apiOAuthDevicePoll(rr, httptest.NewRequest(http.MethodPost, "/api/oauth/device-poll?state=st", nil))
+	if rr.Code != http.StatusConflict {
+		t.Fatalf("oauth device poll: status = %d, body = %s", rr.Code, rr.Body.String())
+	}
 }
