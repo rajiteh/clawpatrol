@@ -3941,6 +3941,10 @@ func runGateway(args []string) {
 	if err != nil {
 		log.Fatalf("dnsvip init: %v", err)
 	}
+	// Record types the gateway does not answer itself are relayed to
+	// the resolver the agent addressed, so that dial gets the same
+	// destination floor as every other relay.
+	dvip.SetRelayCheck(g.relayDestOK)
 	g.dnsvip = dvip
 	if err := g.dnsvip.RebuildFromPolicy(policy); err != nil {
 		log.Fatalf("dnsvip build: %v", err)
