@@ -1646,8 +1646,12 @@ func validateProfileDisambiguators(p *Policy, table *SymbolTable) hcl.Diagnostic
 		// postgres_credential.user is BOTH the wire-protocol user
 		// AND the dispatch discriminator) and have to be set even
 		// when the binding doesn't need disambiguation.
+		//
+		// A profile-inline `placeholder` is allowed: it gates the
+		// credential to requests that carry it, also on a unique
+		// binding (see runtime.ResolveCredential).
 		for credName := range members {
-			inline := pr.Disambiguators[credName]
+			inline := withoutField(pr.Disambiguators[credName], "placeholder")
 			if len(inline) == 0 {
 				continue
 			}
@@ -1679,6 +1683,20 @@ func validateProfileDisambiguators(p *Policy, table *SymbolTable) hcl.Diagnostic
 		}
 	}
 	return diags
+}
+
+// withoutField returns d without the named field.
+func withoutField(d map[string]string, field string) map[string]string {
+	if _, ok := d[field]; !ok {
+		return d
+	}
+	out := make(map[string]string, len(d))
+	for k, v := range d {
+		if k != field {
+			out[k] = v
+		}
+	}
+	return out
 }
 
 // disambiguatorSet returns the set of allowed disambiguator field
