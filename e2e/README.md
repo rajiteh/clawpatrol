@@ -26,6 +26,9 @@ The overlay reuses the example base at
   `10.96.200.21` for `clawpatrol-wg`, and the agent's `--resolve` entries,
 - the local `clawpatrol-kind-e2e:dev` image,
 - a short liveness window (a small `keepalive_interval`),
+- directory config loading (`gateway.hcl` and `profile.hcl`), with the
+  cluster CA projected into the config directory as `ca.crt`,
+- a 2s Kubernetes Secret `refresh_interval`,
 - an e2e HTTP target used to prove tunneled data-path traffic.
 
 The script validates:
@@ -64,6 +67,16 @@ The script validates:
   sysctls, skips hostNetwork and opted-out Pods, and an injected Pod enrolls
   (set `CLAWPATROL_E2E_CHECK_ADMISSION=0` to skip; skipped when the cluster
   does not serve `MutatingAdmissionPolicy` v1),
+- Kubernetes Secret credentials: the script replaces `profile.hcl` with
+  `secrets/secrets.hcl`, a `bearer_token` credential for the cluster API
+  server that reads the Secret `e2e-k8s-token`. The Secret holds a token of
+  the `secret-probe-a` or `secret-probe-b` ServiceAccount, and a
+  `SelfSubjectReview` from the agent shows which token the gateway injected.
+  Without the Role in `secrets/role.yaml`, the restarted gateway logs the 403
+  and `/readyz` returns 503; with the Role it becomes ready and injects the
+  token. A changed Secret takes effect within the refresh interval with no
+  restart. A deleted Secret gives a "not configured" log line and no
+  injection (set `CLAWPATROL_E2E_CHECK_SECRETS=0` to skip),
 - graceful deregistration and peer revocation.
 
 By default the script deletes the e2e namespaces and cluster-scoped RBAC

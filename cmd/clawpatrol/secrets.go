@@ -26,14 +26,18 @@ import (
 // declared `credential "bearer_token" "stripe-live" {}` is reachable
 // via the dashboard, the OAuth registry (if it grew an OAuth flow),
 // or `CLAWPATROL_SECRET_STRIPE-LIVE`, in that priority.
+//
+// A credential with a `secret "kubernetes"` block skips all three and
+// reads only the Kubernetes snapshot.
 type gatewaySecretStore struct {
 	db    *sql.DB
 	oauth *OAuthRegistry
 	env   runtime.SecretStore
+	k8s   *k8sSecretSource
 }
 
-func newGatewaySecretStore(db *sql.DB, oauth *OAuthRegistry) runtime.SecretStore {
-	return &gatewaySecretStore{db: db, oauth: oauth, env: runtime.EnvSecretStore{}}
+func newGatewaySecretStore(db *sql.DB, oauth *OAuthRegistry, k8s *k8sSecretSource) runtime.SecretStore {
+	return &gatewaySecretStore{db: db, oauth: oauth, env: runtime.EnvSecretStore{}, k8s: k8s}
 }
 
 // SetCredentialSlot upserts one slot row into credential_secrets,
@@ -48,6 +52,9 @@ func (s *gatewaySecretStore) SetCredentialSlot(name, slot, value string) error {
 }
 
 func (s *gatewaySecretStore) Get(name string) (runtime.Secret, error) {
+	if s.k8s.Has(name) {
+		return s.k8s.Get(name)
+	}
 	if s.db != nil {
 		sec, ok, err := readCredentialSecrets(s.db, name)
 		if err != nil {
