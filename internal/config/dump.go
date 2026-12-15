@@ -223,6 +223,9 @@ func dumpEntityMap(m map[string]*Entity) map[string]any {
 				}
 			}
 		}
+		if ent.Framework.Secret != nil {
+			row["secret"] = ent.Framework.Secret
+		}
 		out[name] = row
 	}
 	return out
