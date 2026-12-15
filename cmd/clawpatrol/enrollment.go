@@ -544,6 +544,18 @@ func (g *Gateway) registerEnrolledPeer(ctx context.Context, cfg *config.Gateway,
 			if err := deletePeerAPITokensForIP(g.db, peerIP); err != nil {
 				log.Printf("enrollment: rollback peer api tokens for %s: %v", peerIP, err)
 			}
+			if reuseIP != "" {
+				// The revoke removed the old enrollment of this subject too.
+				// Forget its identity so a later owner of the IP is not seen
+				// as this subject.
+				g.brokers.PurgeSubject(identity.SubjectKey)
+				if g.onboard != nil {
+					g.onboard.ForgetIP(peerIP)
+				}
+				if g.agents != nil {
+					g.agents.Delete(peerIP)
+				}
+			}
 		}
 	}()
 
@@ -602,6 +614,7 @@ func (g *Gateway) registerEnrolledPeer(ctx context.Context, cfg *config.Gateway,
 		g.onboard.AssignProfile(peerIP, identity.Profile)
 		g.onboard.SetOwner(peerIP, identity.Owner)
 		g.onboard.SetHostname(peerIP, identity.DisplayName)
+		g.onboard.SetPeerIdentity(peerIP, peerIdentityFromEnrollment(authorizer, identity))
 	}
 	if g.agents != nil {
 		g.agents.Seed(peerIP)
@@ -706,6 +719,7 @@ func (g *Gateway) cleanupEnrolledPeerLocked(_ context.Context, peerIP string) er
 		return nil
 	}
 	p, _ := g.enrolledPeerByIP(peerIP)
+	subject := p.SubjectKey
 	// Revoke the bearer first. If that fails, leave the peer intact so the
 	// caller can report/retry cleanup without creating an authorized token
 	// whose peer and registry records have already disappeared.
@@ -719,6 +733,10 @@ func (g *Gateway) cleanupEnrolledPeerLocked(_ context.Context, peerIP string) er
 			return err
 		}
 	}
+	if id, ok := g.onboard.PeerIdentityForIP(peerIP); ok && subject == "" {
+		subject = id.SubjectKey
+	}
+	g.brokers.PurgeSubject(subject)
 	if g.onboard != nil {
 		g.onboard.ForgetIP(peerIP)
 	}
@@ -897,6 +915,7 @@ func (g *Gateway) reconcileEnrolledPeers(_ context.Context) (int, error) {
 			g.onboard.AssignProfile(p.PeerIP, p.Profile)
 			g.onboard.SetOwner(p.PeerIP, p.Owner)
 			g.onboard.SetHostname(p.PeerIP, p.DisplayName)
+			g.onboard.SetPeerIdentity(p.PeerIP, peerIdentityFromPeer(p))
 		}
 		if g.agents != nil {
 			g.agents.Seed(p.PeerIP)

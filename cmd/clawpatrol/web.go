@@ -1318,6 +1318,14 @@ func (w *webMux) apiCredentialsSet(rw http.ResponseWriter, r *http.Request) {
 		http.Error(rw, "credential reads Kubernetes Secret "+secret+"; change the Secret instead", http.StatusConflict)
 		return
 	}
+	// The broker supplies a brokered credential's value for each pod, and
+	// the request path never reads the store for it. A stored value would
+	// be unused, so refuse it. The dashboard hides the form; this guards
+	// direct API calls.
+	if bs, ok := w.g.brokers.Status(policy, body.ID); ok {
+		http.Error(rw, brokeredStoreError(bs.Ref), http.StatusConflict)
+		return
+	}
 	defer w.lockCredentialSave(body.ID)()
 	verifier, hasVerifier := ent.Body.(runtime.CredentialVerifier)
 	// Snapshot the material before the write so an inconclusive probe
@@ -1479,6 +1487,11 @@ func (w *webMux) apiCredentialsClear(rw http.ResponseWriter, r *http.Request) {
 	// entry.
 	if policy := w.g.policy.Load(); policy == nil || policy.Credentials[body.ID] == nil {
 		http.Error(rw, "unknown credential: "+body.ID, 404)
+		return
+	}
+	// A brokered credential has no stored value to clear (see apiCredentialsSet).
+	if bs, ok := w.g.brokers.Status(w.g.policy.Load(), body.ID); ok {
+		http.Error(rw, brokeredStoreError(bs.Ref), http.StatusConflict)
 		return
 	}
 	defer w.lockCredentialSave(body.ID)()
@@ -2778,6 +2791,14 @@ type Event struct {
 	// so a replay reaches the same credential-pinned rules the gateway
 	// evaluated.
 	Credential string `json:"credential,omitempty"`
+
+	// CredentialSource is "broker" when a broker supplied the injected
+	// values. BrokerUser and BrokerRunID are the grant's subject and
+	// audit_id. BrokerCached reports a grant served from the cache.
+	CredentialSource string `json:"credential_source,omitempty"`
+	BrokerUser       string `json:"broker_user,omitempty"`
+	BrokerRunID      string `json:"broker_run_id,omitempty"`
+	BrokerCached     bool   `json:"broker_cached,omitempty"`
 }
 
 // eventPacket carries an event plus its marshaled JSON bytes. drain()

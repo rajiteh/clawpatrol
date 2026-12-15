@@ -1,0 +1,3 @@
+error: error_broker_bad_via.hcl:22:12: Unknown broker — via = webhook_broker.missing references a broker block that is not declared.
+error: error_broker_bad_via.hcl:31:12: Unknown broker — via = https.github references a broker block that is not declared.
+error: error_broker_bad_via.hcl:40:12: Invalid via — via must be a reference to a broker block, for example `via = webhook_broker.delegated`.
