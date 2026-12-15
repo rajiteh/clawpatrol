@@ -190,7 +190,7 @@ func newKubernetesCredentialDispatchHarness(t *testing.T, policyHCL string) *kub
 		certs:   certs,
 		sink:    sink,
 		hitl:    newHITLRegistry(sink),
-		secrets: newGatewaySecretStore(db, nil),
+		secrets: newGatewaySecretStore(db, nil, nil),
 		onboard: newOnboardRegistry(),
 	}
 	gateway.cfg.Store(gw)
