@@ -269,6 +269,13 @@ const relayDialFloor = 2 * time.Second
 // its metadata service; which of the two a given lookup happens to put
 // first is not something to resolve by racing.
 func (g *Gateway) dialRelayHost(ctx context.Context, host string, port int) (net.Conn, error) {
+	return g.dialRelayHostFor(ctx, host, port, nil)
+}
+
+// dialRelayHostFor is dialRelayHost with a second check that runs on
+// each resolved address after the floor. A check error refuses the
+// dial before any connection is made.
+func (g *Gateway) dialRelayHostFor(ctx context.Context, host string, port int, check func(netip.Addr) error) (net.Conn, error) {
 	ctx, cancel := context.WithTimeout(ctx, relayDialTimeout)
 	defer cancel()
 	addrs, err := g.resolveRelayHost(ctx, host)
@@ -279,6 +286,13 @@ func (g *Gateway) dialRelayHost(ctx context.Context, host string, port int) (net
 	for _, ip := range addrs {
 		if err := relayDestAllowed(ip, policy); err != nil {
 			return nil, fmt.Errorf("%s: %w", host, err)
+		}
+	}
+	if check != nil {
+		for _, ip := range addrs {
+			if err := check(ip); err != nil {
+				return nil, fmt.Errorf("%s: %w", host, err)
+			}
 		}
 	}
 	// Each address gets its own slice of the budget, so one that
