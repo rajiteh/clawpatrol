@@ -303,6 +303,11 @@ func (w *webMux) routes() []webRoute {
 		// session to clear; the dashboard SPA disables the button for
 		// them rather than calling this endpoint).
 		{Method: http.MethodPost, Path: "/__logout", Auth: authDashboard, Handler: w.apiDashboardLogout},
+		// OIDC login (only when `oidc {}` is set; 404 otherwise). Public
+		// like /__login: they are how a caller gets a session. The
+		// callback binds to the browser through the state cookie.
+		{Method: http.MethodGet, Path: oidcStartPath, Auth: authPublic, Handler: w.serveOIDCStart},
+		{Method: http.MethodGet, Path: oidcCallbackPath, Auth: authPublic, Handler: w.serveOIDCCallback},
 	}
 }
 
@@ -316,9 +321,12 @@ func (w *webMux) routes() []webRoute {
 //     happens downstream in tailnetGate; this gate only decides that
 //     the request is allowed to reach the tailnet check.
 //
-// When no root row exists (fresh install), every protected request is
-// redirected to /__login, which renders the first-run "set password"
-// form. The dashboard cannot serve any management endpoint until a
+// With an `oidc {}` block, the session must come from an OIDC login
+// (see sessionPrincipal) and there is no first-run step.
+//
+// Without it, when no root row exists (fresh install), every protected
+// request is redirected to /__login, which renders the first-run "set
+// password" form. The dashboard cannot serve any management endpoint until a
 // password is set, so credentials / profile state can never be
 // created before there is an operator to protect them. See
 // doc/security-model.md for the full trust statement.
@@ -373,11 +381,17 @@ func (w *webMux) dashboardAuthGate(next http.Handler) http.Handler {
 
 		// First-run gate: until a root row exists, every protected
 		// request redirects to /__login (which renders the "set
-		// password" form). API callers see 401 with a hint.
-		_, rootExists, err := lookupDashboardUser(w.g.db, dashboardRootUsername)
-		if err != nil {
-			http.Error(rw, "dashboard auth lookup failed", http.StatusServiceUnavailable)
-			return
+		// password" form). API callers see 401 with a hint. OIDC
+		// mode has no root password, so it skips this.
+		oidcOn := w.g.cfg.Load().OIDC() != nil
+		rootExists := oidcOn
+		if !oidcOn {
+			var err error
+			_, rootExists, err = lookupDashboardUser(w.g.db, dashboardRootUsername)
+			if err != nil {
+				http.Error(rw, "dashboard auth lookup failed", http.StatusServiceUnavailable)
+				return
+			}
 		}
 		if !rootExists {
 			if path == dashboardLoginPath {
@@ -393,11 +407,13 @@ func (w *webMux) dashboardAuthGate(next http.Handler) http.Handler {
 		}
 
 		// Session-cookie path: look up the cookie's token-hash in
-		// the dashboard_sessions table. Hit → inject the password
+		// the dashboard_sessions table. Hit → inject the session's
 		// principal so tailnetGate downstream short-circuits.
 		if username := w.lookupSessionFromRequest(r); username != "" {
-			next.ServeHTTP(rw, r.WithContext(contextWithPrincipal(r.Context(), w.dashboardPasswordPrincipal())))
-			return
+			if p, ok := w.sessionPrincipal(username, oidcOn); ok {
+				next.ServeHTTP(rw, r.WithContext(contextWithPrincipal(r.Context(), p)))
+				return
+			}
 		}
 
 		// Tailnet allowlist path: defer to tailnetGate so it can
@@ -459,8 +475,9 @@ func safeDashboardLoginNext(next string) string {
 	return next
 }
 
-// apiDashboardLogin serves /__login. Two modes, switched on whether
-// the root row exists:
+// apiDashboardLogin serves /__login. With `oidc {}` set it renders
+// only the SSO button and refuses password POSTs. Otherwise two
+// modes, switched on whether the root row exists:
 //
 //   - first-run (GET): render the "set password" form (two fields).
 //     POST: validate password == confirm, length >= 12, upsert root,
@@ -469,6 +486,14 @@ func safeDashboardLoginNext(next string) string {
 //     POST: bcrypt-verify, mint a session, set cookie, redirect.
 func (w *webMux) apiDashboardLogin(rw http.ResponseWriter, r *http.Request) {
 	next := safeDashboardLoginNext(r.URL.Query().Get("next"))
+	if w.g.cfg.Load().OIDC() != nil {
+		if r.Method == "POST" {
+			renderLoginOIDC(rw, next, "password login is disabled; sign in with SSO", http.StatusForbidden)
+			return
+		}
+		renderLoginOIDC(rw, next, "", http.StatusOK)
+		return
+	}
 	_, rootExists, err := lookupDashboardUser(w.g.db, dashboardRootUsername)
 	if err != nil {
 		http.Error(rw, "dashboard auth lookup failed", http.StatusServiceUnavailable)
@@ -497,7 +522,7 @@ func (w *webMux) apiDashboardLogin(rw http.ResponseWriter, r *http.Request) {
 				return
 			}
 			log.Printf("dashboard auth: root password initialized via /__login first-run flow")
-			if err := w.mintAndSetSessionCookie(rw, dashboardRootUsername); err != nil {
+			if err := w.mintAndSetSessionCookie(rw, dashboardRootUsername, false); err != nil {
 				http.Error(rw, "could not mint session", http.StatusInternalServerError)
 				return
 			}
@@ -513,7 +538,7 @@ func (w *webMux) apiDashboardLogin(rw http.ResponseWriter, r *http.Request) {
 			renderLogin(rw, next, "wrong password", false, http.StatusUnauthorized)
 			return
 		}
-		if err := w.mintAndSetSessionCookie(rw, dashboardRootUsername); err != nil {
+		if err := w.mintAndSetSessionCookie(rw, dashboardRootUsername, false); err != nil {
 			http.Error(rw, "could not mint session", http.StatusInternalServerError)
 			return
 		}
@@ -560,8 +585,9 @@ const dashboardMinPasswordLen = 12
 // username, then writes the raw token to the cp_session cookie. The
 // cookie's Max-Age matches the configured TTL — same window the
 // server-side row enforces — so the browser stops sending it the
-// moment the server stops accepting it.
-func (w *webMux) mintAndSetSessionCookie(rw http.ResponseWriter, username string) error {
+// moment the server stops accepting it. secure sets the cookie's
+// Secure attribute; OIDC logins set it when public_url is https.
+func (w *webMux) mintAndSetSessionCookie(rw http.ResponseWriter, username string, secure bool) error {
 	ttl := w.dashboardSessionTTL()
 	token, err := createDashboardSession(w.g.db, username, ttl)
 	if err != nil {
@@ -573,6 +599,7 @@ func (w *webMux) mintAndSetSessionCookie(rw http.ResponseWriter, username string
 		Value:    token,
 		Path:     "/",
 		HttpOnly: true,
+		Secure:   secure,
 		SameSite: http.SameSiteLaxMode,
 		MaxAge:   int(ttl.Seconds()),
 	})
@@ -582,11 +609,16 @@ func (w *webMux) mintAndSetSessionCookie(rw http.ResponseWriter, username string
 func renderLogin(rw http.ResponseWriter, next, errMsg string, firstRun bool, status int) {
 	rw.Header().Set("Content-Type", "text/html; charset=utf-8")
 	rw.WriteHeader(status)
-	_ = loginTpl.Execute(rw, struct {
-		Next     string
-		Error    string
-		FirstRun bool
-	}{next, errMsg, firstRun})
+	_ = loginTpl.Execute(rw, loginView{Next: next, Error: errMsg, FirstRun: firstRun})
+}
+
+// loginView is the data for dashboard/login.html.
+type loginView struct {
+	Next     string
+	Error    string
+	FirstRun bool
+	// OIDC renders the SSO button in place of the password form.
+	OIDC bool
 }
 
 // tailnetGate runs downstream of dashboardAuthGate. Three jobs:
@@ -664,7 +696,7 @@ func (w *webMux) tailnetGate(next http.Handler) http.Handler {
 		// the principalFromContext check above.
 		if needsOperatorGate(w.authRequirementForPath(r.URL.Path)) {
 			if !config.MatchDashboardOperator(login, w.g.cfg.Load().Operators()) {
-				http.Error(rw, "operator routes require a dashboard password session or a tailnet login matching the operators allowlist", http.StatusForbidden)
+				http.Error(rw, "operator routes require a dashboard session or a tailnet login matching the operators allowlist", http.StatusForbidden)
 				return
 			}
 		}
@@ -1110,8 +1142,9 @@ func (w *webMux) selectedProfileForRequest(r *http.Request) (key, label string) 
 //
 // Source of truth is the principal injected by dashboardAuthGate /
 // tailnetGate. For password sessions the principal carries
-// {Kind: dashboard_password, Owner: "root"}; for tailnet allowlist
-// hits it carries {Kind: tailnet, Owner: <login>, Device, Host}. We
+// {Kind: dashboard_password, Owner: "root"}; for OIDC sessions
+// {Kind: oidc, Owner: <identity>}; for tailnet allowlist hits it
+// carries {Kind: tailnet, Owner: <login>, Device, Host}. We
 // fall back to the bare whois lookup only when no principal is on
 // the context (e.g. on a route the gate let through without one,
 // which shouldn't happen for authDashboard but stays defensive).
@@ -1136,6 +1169,8 @@ func (w *webMux) whoamiData(r *http.Request) map[string]string {
 			out["auth_method"] = "password"
 		case principalTailnet:
 			out["auth_method"] = "tailscale"
+		case principalOIDC:
+			out["auth_method"] = "oidc"
 		}
 		return out
 	}
