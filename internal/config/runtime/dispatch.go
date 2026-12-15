@@ -211,8 +211,8 @@ func unevaluableCause(req *match.Request) string {
 // ties are impossible at runtime — but if one ever shows up we
 // return nil rather than silently mis-routing.
 //
-// Single-entry bindings short-circuit unconditionally: with only one
-// credential on a (profile, endpoint), there's nothing to
+// Single-entry bindings without a placeholder short-circuit: with
+// only one credential on a (profile, endpoint), there's nothing to
 // disambiguate. The credential's body fields (postgres_credential's
 // `user`, clickhouse's `database`, etc.) still drive upstream auth,
 // but the agent doesn't need to mirror those values in its
@@ -220,6 +220,11 @@ func unevaluableCause(req *match.Request) string {
 // Multi-entry endpoints still go through the disambiguator filter
 // below so placeholder-driven `pg_ro` / `pg_rw` patterns keep
 // working.
+//
+// A placeholder is a gate. A single entry with a `placeholder` (block
+// side or profile inline) also goes through the filter, so a request
+// that does not carry the placeholder gets nil and the caller forwards
+// it unchanged.
 //
 // Returns nil when the profile is unknown OR the profile binds no
 // credential to ep — the caller (endpoint plugin) decides whether to
@@ -232,7 +237,7 @@ func ResolveCredential(policy *config.CompiledPolicy, profile string, ep *config
 	if len(entries) == 0 {
 		return nil
 	}
-	if len(entries) == 1 {
+	if len(entries) == 1 && entries[0].Disambiguators["placeholder"] == "" {
 		return entries[0]
 	}
 	// Placeholder detection: if any entry constrains "placeholder",
@@ -425,7 +430,11 @@ func profileCredentialsAt(policy *config.CompiledPolicy, profile, epName string)
 		return nil
 	}
 	if len(ep.Credentials) == 1 {
-		return []*config.CompiledCredential{{Credential: ep.Credentials[0]}}
+		c := &config.CompiledCredential{Credential: ep.Credentials[0]}
+		if ph := c.Credential.Framework.Str("placeholder"); ph != "" {
+			c.Disambiguators = map[string]string{"placeholder": ph}
+		}
+		return []*config.CompiledCredential{c}
 	}
 	return nil
 }
