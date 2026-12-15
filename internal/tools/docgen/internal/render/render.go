@@ -45,6 +45,7 @@ func (r *renderer) run() (string, error) {
 
 	for _, kind := range []config.Kind{
 		config.KindApprover,
+		config.KindBroker,
 		config.KindCredential,
 		config.KindEndpoint,
 		config.KindEnrollment,
@@ -61,7 +62,7 @@ func (r *renderer) writeHeader() {
 
 A clawpatrol gateway config mixes **operational** settings in the
 required top-level ` + "`gateway { ... }`" + ` block with **policy** blocks.
-Policy blocks (` + "`approver`, `credential`, `tunnel`, `endpoint`, `enrollment`, `rule`" + `)
+Policy blocks (` + "`approver`, `broker`, `credential`, `tunnel`, `endpoint`, `enrollment`, `rule`" + `)
 dispatch to a plugin chosen by the block's first label.
 
 ## How to read this page
@@ -78,7 +79,7 @@ Each block section lists the attributes the loader accepts, with:
 - **Required** — ` + "`yes`" + ` if the loader rejects the block when the
   attribute is missing.
 
-Plugin-dispatched kinds (` + "`approver`, `credential`, `tunnel`, `endpoint`, `enrollment`, `rule`" + `)
+Plugin-dispatched kinds (` + "`approver`, `broker`, `credential`, `tunnel`, `endpoint`, `enrollment`, `rule`" + `)
 list one subsection per registered type.
 
 `)
@@ -147,7 +148,7 @@ func upperFirst(s string) string {
 
 func (r *renderer) writeOperational() {
 	r.out.WriteString("## Top-level blocks\n\n")
-	r.out.WriteString("Operational settings live under the required top-level `gateway { ... }` block. The optional `defaults { ... }` block carries policy fallbacks. Labeled policy blocks (`profile`, `approver`, `credential`, `endpoint`, `enrollment`, `rule`, `tunnel`) are documented in their own sections.\n\n")
+	r.out.WriteString("Operational settings live under the required top-level `gateway { ... }` block. The optional `defaults { ... }` block carries policy fallbacks. Labeled policy blocks (`profile`, `approver`, `broker`, `credential`, `endpoint`, `enrollment`, `rule`, `tunnel`) are documented in their own sections.\n\n")
 	r.writeStructTable("config", "Gateway", reflect.TypeOf(config.Gateway{}))
 	r.out.WriteString("## `gateway { ... }`\n\n")
 	r.out.WriteString("The gateway block carries operational settings — listen addresses, the WireGuard / Tailscale transport sub-blocks, session and retention windows, telemetry, and the resolver.\n\n")
@@ -189,6 +190,7 @@ func (r *renderer) writeKind(kind config.Kind) {
 	}
 	if kind == config.KindCredential {
 		r.writeCredentialSecretBlock()
+		r.writeCredentialBrokerSecretBlock()
 	}
 
 	for _, p := range plugins {
@@ -208,6 +210,17 @@ func (r *renderer) writeCredentialSecretBlock() {
 	r.out.WriteString("| `key` | `string` | no | Secret key for the unnamed slot. Default `value`. |\n")
 	r.out.WriteString("| `keys` | `map(string)` | no | Slot name to Secret key. A slot that is not in the map reads the key with the same name. |\n\n")
 	r.out.WriteString("```hcl\ncredential \"mtls_credential\" \"corp-mtls\" {\n  secret \"kubernetes\" {\n    name = \"corp-tls\"\n    keys = { cert = \"tls.crt\", key = \"tls.key\", ca = \"ca.crt\" }\n  }\n}\n```\n\n")
+}
+
+// writeCredentialBrokerSecretBlock documents `secret "broker"`.
+func (r *renderer) writeCredentialBrokerSecretBlock() {
+	r.out.WriteString("### `secret \"broker\" { ... }` (`github_oauth`, `bearer_token`, `header_token`)\n\n")
+	r.out.WriteString("Gets the credential's slot values from a `broker` block for each request, for the enrolled workload that sent the request. The broker returns `value` for the unnamed slot and `extras` keys for named slots. If the broker refuses or fails, the request fails with `403` or `502` and the placeholder is never forwarded. Valid only on HTTPS endpoints. A profile can bind at most one brokered credential for each endpoint. Credentials that read the same `name` through the same `via` must declare the same slots.\n\n")
+	r.out.WriteString("| Attribute | Type | Required | Description |\n")
+	r.out.WriteString("|-----------|------|----------|-------------|\n")
+	r.out.WriteString("| `via` | `ref(broker)` | yes | The broker block, for example `webhook_broker.delegated`. |\n")
+	r.out.WriteString("| `name` | `string` | yes | The name the broker resolves. Matches `^[a-z0-9-]{1,63}$`. |\n\n")
+	r.out.WriteString("```hcl\ncredential \"github_oauth\" \"owner-github\" {\n  endpoint = https.github\n  secret \"broker\" {\n    via  = webhook_broker.delegated\n    name = \"github-delegated\"\n  }\n}\n```\n\n")
 }
 
 func (r *renderer) writePlugin(kind config.Kind, p *config.Plugin) {
@@ -394,7 +407,7 @@ func skipPublicConfigReferenceField(pkgName, typeName, fieldName string) bool {
 func (r *renderer) fieldRefs(pkgName, typeName string) map[string]string {
 	out := map[string]string{}
 	for _, kind := range []config.Kind{
-		config.KindApprover, config.KindCredential, config.KindTunnel, config.KindEndpoint, config.KindRule, config.KindEnrollment,
+		config.KindApprover, config.KindBroker, config.KindCredential, config.KindTunnel, config.KindEndpoint, config.KindRule, config.KindEnrollment,
 	} {
 		for _, p := range config.AllPlugins(kind) {
 			rt := pluginStructType(p)
@@ -524,6 +537,8 @@ func exampleValue(t reflect.Type, fieldName string) string {
 			return `"claude-haiku-4-5-20251001"`
 		case "channel":
 			return `"#approvals"`
+		case "url":
+			return `"https://broker.example.test/v1/grant"`
 		case "host":
 			return `"db.internal:5432"`
 		case "database":
