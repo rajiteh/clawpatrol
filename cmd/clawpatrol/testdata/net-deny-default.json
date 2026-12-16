@@ -1,0 +1,15 @@
+{
+  "action": {
+    "peer_ip": "10.55.0.2",
+    "profile": "default",
+    "net": {
+      "proto": "tcp",
+      "dst_ip": "198.51.100.7",
+      "dst_port": 22
+    }
+  },
+  "match": {
+    "verdict": "deny",
+    "reason": "no matching allow rule"
+  }
+}
