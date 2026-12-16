@@ -97,6 +97,24 @@ export type Integration = {
   // credential stays connected on the token it still holds. Never
   // carries a provider response body or token material.
   refresh_error?: string;
+  // Set when the credential reads its value from a Kubernetes Secret
+  // (a `secret "kubernetes"` block in the HCL). The dashboard shows
+  // such a credential as read-only.
+  source?: CredentialSource | null;
+};
+
+export type CredentialSource = {
+  kind: "kubernetes";
+  // "<namespace>/<name>".
+  secret: string;
+  // True before the gateway has read the Secret once.
+  pending?: boolean;
+  // True when the Secret does not exist.
+  missing?: boolean;
+  // Unix seconds of the last successful read.
+  fetched_at?: number;
+  // Last read error, when the last read failed.
+  error?: string;
 };
 
 // tailscaleConnect asks the gateway for the live tsnet login URL.

@@ -187,10 +187,27 @@ func (r *renderer) writeKind(kind config.Kind) {
 		}
 		r.out.WriteString(".\n\n")
 	}
+	if kind == config.KindCredential {
+		r.writeCredentialSecretBlock()
+	}
 
 	for _, p := range plugins {
 		r.writePlugin(kind, p)
 	}
+}
+
+// writeCredentialSecretBlock documents the framework-level `secret`
+// block that every credential type with secret slots accepts.
+func (r *renderer) writeCredentialSecretBlock() {
+	r.out.WriteString("### `secret \"kubernetes\" { ... }` (any credential with secret slots)\n\n")
+	r.out.WriteString("Reads the credential's slot values from a Kubernetes Secret. The credential then reads no other source. Not valid on OAuth-flow or Tailscale credentials.\n\n")
+	r.out.WriteString("| Attribute | Type | Required | Description |\n")
+	r.out.WriteString("|-----------|------|----------|-------------|\n")
+	r.out.WriteString("| `name` | `string` | yes | Secret name. |\n")
+	r.out.WriteString("| `namespace` | `string` | no | Secret namespace. Default: the gateway namespace. |\n")
+	r.out.WriteString("| `key` | `string` | no | Secret key for the unnamed slot. Default `value`. |\n")
+	r.out.WriteString("| `keys` | `map(string)` | no | Slot name to Secret key. A slot that is not in the map reads the key with the same name. |\n\n")
+	r.out.WriteString("```hcl\ncredential \"mtls_credential\" \"corp-mtls\" {\n  secret \"kubernetes\" {\n    name = \"corp-tls\"\n    keys = { cert = \"tls.crt\", key = \"tls.key\", ca = \"ca.crt\" }\n  }\n}\n```\n\n")
 }
 
 func (r *renderer) writePlugin(kind config.Kind, p *config.Plugin) {
