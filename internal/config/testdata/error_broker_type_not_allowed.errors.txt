@@ -1,0 +1,1 @@
+error: error_broker_type_not_allowed.hcl:18:1: Invalid secret block on credential "gh" — Credential type "basic_auth" cannot use secret "broker". Allowed types: "bearer_token", "github_oauth", "header_token".

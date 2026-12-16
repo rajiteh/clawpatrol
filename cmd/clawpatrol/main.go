@@ -462,6 +462,8 @@ type Gateway struct {
 	// instances across endpoints; the dispatcher consults it from
 	// dialUpstream / ConnHandle.DialUpstream callbacks.
 	tunnels *TunnelManager
+	// brokers serves brokered credentials to enrolled peers.
+	brokers *brokerSource
 	// transports memoizes one http.Transport per endpoint. Avoids the
 	// per-request allocation + idle-conn-pool reset of the old path.
 	transports sync.Map // *config.CompiledEndpoint -> *http.Transport
@@ -1033,6 +1035,7 @@ func (g *Gateway) reloadConfigFromFileLocked(path string) error {
 	if g.tunnels != nil {
 		g.tunnels.SetPolicy(context.Background(), policy)
 	}
+	g.brokers.SetPolicy(policy)
 	if g.dnsvip != nil {
 		if err := g.dnsvip.RebuildFromPolicy(policy); err != nil {
 			return fmt.Errorf("dnsvip rebuild on reload: %w", err)
@@ -3222,8 +3225,18 @@ func (g *Gateway) mitmHTTPSWithCertHost(c net.Conn, host, certHost string, ep *c
 			injector, wantsHTTP := cc.Credential.Body.(runtime.HTTPCredentialRuntime)
 			signer, wantsSign := cc.Credential.Body.(runtime.HTTPRequestSigner)
 			wsRewriter, wantsWS := cc.Credential.Body.(runtime.WebSocketCredentialRuntime)
+			var brokerSec *runtime.Secret
+			if cc.Credential.Framework.Secret.IsBroker() {
+				sec, res := g.brokers.Secret(req.Context(), pip, profile, cc.Credential, ev.ID)
+				setBrokerEventFields(&ev, res)
+				if res.refused() {
+					g.refuseBrokered(tc, req, cc.Credential.Symbol.Name, res, &ev, start, hitlRetryConsumedOperation, asyncOp, bufferedBody)
+					return
+				}
+				brokerSec = &sec
+			}
 			if wantsHTTP || wantsSign || (wantsWS && isWSUpgrade(req)) {
-				sec, err := g.secrets.Get(cc.Credential.Symbol.Name)
+				sec, err := g.injectionSecret(cc.Credential, brokerSec)
 				if err != nil {
 					log.Printf("secret %s: %v — forwarding without injection", cc.Credential.Symbol.Name, err)
 				} else if len(sec.Bytes) == 0 && len(sec.Extras) == 0 {
@@ -3259,8 +3272,9 @@ func (g *Gateway) mitmHTTPSWithCertHost(c net.Conn, host, certHost string, ep *c
 						// forwarding a half-transformed request.
 						bodyBefore, urlBefore, headersBefore := req.Body, req.URL.String(), req.Header.Clone()
 						if err := injector.InjectHTTP(req.Context(), req, sec); err != nil {
-							if rewritesRequest {
+							if rewritesRequest || brokerSec != nil {
 								log.Printf("transform %s: %v; failing closed", cc.Credential.Symbol.Name, err)
+								g.failHITLOperations(req.Context(), hitlRetryConsumedOperation, asyncOp, "credential injection failed")
 								_, _ = fmt.Fprintf(tc, "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
 								ev.Status = "502"
 								ev.Action = "error"
@@ -3956,7 +3970,7 @@ func runGateway(args []string) {
 	g.k8sSecrets = newK8sSecretSource(func() (k8sSecretGetter, error) { return g.sharedK8sClient() })
 	g.k8sSecrets.onChange = g.verifyK8sCredential
 	g.k8sSecrets.SetPolicy(policy, cfg.KubernetesSecretsRefresh())
-	g.secrets = newGatewaySecretStore(db, oauthReg, g.k8sSecrets)
+	g.secrets = newGatewaySecretStore(db, oauthReg, g.k8sSecrets, g.credentialIsBrokered)
 	warnShadowedCredentialSecrets(db, g.k8sSecrets, policy)
 	go g.k8sSecrets.Run(context.Background())
 	g.hitl.asyncGrantResolver = g.resolveAsyncHITLGrant
@@ -3966,6 +3980,9 @@ func runGateway(args []string) {
 	g.policy.Store(policy)
 	g.connIdx.Store(runtime.BuildConnIndex(policy))
 	g.tunnels.SetPolicy(context.Background(), policy)
+	g.brokers = newBrokerSource(g.onboard.PeerIdentityForIP)
+	g.brokers.SetPolicy(policy)
+	go g.brokers.Run(context.Background())
 	// Sweep tunnel pods orphaned by a previous daemon lifetime (a
 	// SIGKILL / OOM / panic skips the SIGTERM-driven CloseAll). Runs in
 	// the background so a slow or unreachable cluster can't stall
