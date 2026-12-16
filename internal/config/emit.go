@@ -20,6 +20,7 @@ type RefIndex struct {
 	approverTyp map[string]string
 	tunnelType  map[string]string
 	endpointTyp map[string]string
+	brokerType  map[string]string
 }
 
 func newRefIndex(p *Policy) *RefIndex {
@@ -28,6 +29,7 @@ func newRefIndex(p *Policy) *RefIndex {
 		approverTyp: map[string]string{},
 		tunnelType:  map[string]string{},
 		endpointTyp: map[string]string{},
+		brokerType:  map[string]string{},
 	}
 	if p == nil {
 		return r
@@ -50,6 +52,11 @@ func newRefIndex(p *Policy) *RefIndex {
 	for n, e := range p.Endpoints {
 		if e != nil && e.Plugin != nil {
 			r.endpointTyp[n] = e.Plugin.Type
+		}
+	}
+	for n, e := range p.Brokers {
+		if e != nil && e.Plugin != nil {
+			r.brokerType[n] = e.Plugin.Type
 		}
 	}
 	// Built-in approvers (e.g. dashboard) carry the synthetic "builtin"
@@ -83,6 +90,10 @@ func (r *RefIndex) Ref(kind Kind, name string) string {
 		}
 	case KindEndpoint:
 		if t := r.endpointTyp[name]; t != "" {
+			return t + "." + name
+		}
+	case KindBroker:
+		if t := r.brokerType[name]; t != "" {
 			return t + "." + name
 		}
 	case KindRule, KindProfile:
@@ -164,10 +175,12 @@ func Emit(gw *Gateway) ([]byte, error) {
 	// alphabetical for entries Order doesn't cover (defensive — every
 	// loaded entry is in Order in practice).
 	emitGroup(body, p, KindApprover)
+	emitGroup(body, p, KindBroker)
 	emitGroup(body, p, KindCredential)
 	emitGroup(body, p, KindTunnel)
 	emitGroup(body, p, KindEndpoint)
 	emitGroup(body, p, KindRule)
+	emitGroup(body, p, KindEnrollment)
 	emitGroup(body, p, KindProfile)
 
 	return f.Bytes(), nil
@@ -195,6 +208,8 @@ func emitGatewayBlock(body *hclwrite.Body, s *GatewaySettings) {
 	}
 	setStr("public_url", s.PublicURL)
 	setStr("state_dir", s.StateDir)
+	setStr("ca_cert_file", s.CACertFile)
+	setStr("ca_key_file", s.CAKeyFile)
 	setStr("dashboard_session_ttl", s.DashboardSessionTTL)
 	if s.DashboardConfigWrites {
 		gw.SetAttributeValue("dashboard_config_writes", cty.BoolVal(true))
@@ -217,11 +232,24 @@ func emitGatewayBlock(body *hclwrite.Body, s *GatewaySettings) {
 		}
 	}
 
+	if s.OIDC != nil {
+		emitOIDCBlock(gw, s.OIDC)
+	}
+
 	if s.WireGuard != nil {
 		emitWireGuardBlock(gw, s.WireGuard)
 	}
 	if s.Tailscale != nil {
 		emitTailscaleBlock(gw, s.Tailscale)
+	}
+	if s.Secrets != nil {
+		sb := gw.AppendNewBlock("secrets", nil).Body()
+		if k := s.Secrets.Kubernetes; k != nil {
+			kb := sb.AppendNewBlock("kubernetes", nil).Body()
+			if k.RefreshInterval != "" {
+				kb.SetAttributeValue("refresh_interval", cty.StringVal(k.RefreshInterval))
+			}
+		}
 	}
 }
 
@@ -232,6 +260,9 @@ func emitWireGuardBlock(parent *hclwrite.Body, w *WireGuardBlock) {
 	}
 	if w.ListenPort != 0 {
 		b.SetAttributeValue("listen_port", cty.NumberIntVal(int64(w.ListenPort)))
+	}
+	if w.MTU != nil {
+		b.SetAttributeValue("mtu", cty.NumberIntVal(int64(*w.MTU)))
 	}
 	if w.HostLoopbackPort != 0 {
 		b.SetAttributeValue("host_loopback_port", cty.NumberIntVal(int64(w.HostLoopbackPort)))
@@ -301,6 +332,9 @@ func emitDefaultsBlock(body *hclwrite.Body, d *Defaults) {
 	if d.HumanOnTimeout != "" {
 		b.SetAttributeValue("human_on_timeout", cty.StringVal(d.HumanOnTimeout))
 	}
+	if d.FlowNameTTL != "" {
+		b.SetAttributeValue("flow_name_ttl", cty.StringVal(d.FlowNameTTL))
+	}
 }
 
 // emitGroup walks p.Order, filters by kind, and emits each entry's
@@ -362,6 +396,18 @@ func leftoverNames(p *Policy, kind Kind, emitted map[string]bool) []string {
 				out = append(out, n)
 			}
 		}
+	case KindEnrollment:
+		for n := range p.Enrollments {
+			if !emitted[n] {
+				out = append(out, n)
+			}
+		}
+	case KindBroker:
+		for n := range p.Brokers {
+			if !emitted[n] {
+				out = append(out, n)
+			}
+		}
 	case KindProfile:
 		for n := range p.Profiles {
 			if !emitted[n] {
@@ -405,6 +451,18 @@ func emitOne(body *hclwrite.Body, p *Policy, kind Kind, name string) bool {
 			return false
 		}
 		emitEntityBlock(body, "tunnel", ent, name)
+	case KindEnrollment:
+		ent, ok := p.Enrollments[name]
+		if !ok {
+			return false
+		}
+		emitEntityBlock(body, "enrollment", ent, name)
+	case KindBroker:
+		ent, ok := p.Brokers[name]
+		if !ok {
+			return false
+		}
+		emitEntityBlock(body, "broker", ent, name)
 	case KindProfile:
 		pr, ok := p.Profiles[name]
 		if !ok {
@@ -461,6 +519,9 @@ func emitFrameworkAttrs(b *hclwrite.Body, ent *Entity) {
 				SetIdent(b, spec.Name, ri.Ref(spec.Kind, ref))
 			}
 		}
+	}
+	if ent.Framework.Secret != nil {
+		emitSecretRef(b, ent.Framework.Secret)
 	}
 }
 

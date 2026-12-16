@@ -59,6 +59,10 @@ GH_TOKEN=ghp_clawpatrol_placeholder_do_not_use
 GITHUB_TOKEN=ghp_clawpatrol_placeholder_do_not_use
 ```
 
+If the profile gives the credential a `placeholder` (see
+[Gate a credential on its placeholder](#gate-a-credential-on-its-placeholder)),
+the pushed value is that placeholder instead of the built-in one.
+
 `gh auth status`, the `octokit` SDK, GitHub Actions tooling — they
 all read those env var names and find what looks like a valid
 classic PAT. Anthropic, OpenAI, and Gemini ship similarly
@@ -82,7 +86,7 @@ eval "$(clawpatrol env)"
 Set `CLAWPATROL_NO_ENV=1` to disable pushdown for a single
 invocation.
 
-Generic credential types (`bearer_token`, `header_token`, `mtls`)
+Generic credential types (`bearer_token`, `header_token`, `header_tokens`, `mtls`)
 have no built-in pushdown — their SDKs don't have a published env
 var convention. For those, either dial directly through the
 gateway's network path (the credential still injects at MITM time)
@@ -125,6 +129,45 @@ The agent under this profile gets
 env, calls `api.github.com` through the tunnel, and the gateway
 swaps in the real PAT. Most credentials live here.
 
+A credential without a `placeholder` injects on every request to its
+endpoint, whatever token the agent sends.
+
+### Gate a credential on its placeholder
+
+Set `placeholder` when the credential must inject only for requests
+that carry the placeholder. Requests that do not carry it go upstream
+unchanged, with the agent's own token. Use this when the workload
+can also hold a real token of its own for the same service.
+
+```hcl
+credential "github_oauth" "github" {
+  endpoint    = https.github
+  placeholder = "ghp_clawpatrol_placeholder_do_not_use"
+}
+
+profile "default" {
+  credentials = [github_oauth.github]
+}
+```
+
+You can also set it on the profile entry:
+`{ credential = github_oauth.github, placeholder = "..." }`. The
+profile value overrides the block value and applies to that profile
+only.
+
+| Request carries | Result |
+|---|---|
+| The placeholder | The gateway injects the real secret. |
+| Another token, or none | The request goes upstream unchanged. |
+
+Rules pinned with `credential = github_oauth.github` apply only to
+requests that carry the placeholder. Put rules that must apply to all
+traffic on the endpoint without a `credential` pin.
+
+Env pushdown sends the configured placeholder. Using the built-in
+value (`ghp_clawpatrol_placeholder_do_not_use` for GitHub) keeps the
+agent's tools working without other changes.
+
 ## Two credentials at one endpoint: placeholder dispatch
 
 When a profile wields **two credentials of the same family at the
@@ -155,15 +198,16 @@ placeholders and substitutes the matching credential's real bytes.
 A bare-name entry in the same list (no inline object) is the
 **fallback** for that (profile, endpoint) pair — used when the
 agent sends nothing matching a placeholder. At most one fallback
-per (profile, endpoint).
+per (profile, endpoint). Without a fallback, a request that matches
+no placeholder goes upstream unchanged.
 
 ### Getting the placeholder into the agent's env
 
-The daemon's env pushdown is per-plugin, not per-credential — it
-exports one value per env var, not a value per (env var,
-credential) pair. So for placeholder dispatch you set the env var
-manually before launching the workflow that should use that
-credential:
+Env pushdown exports one value per env var name. Each credential
+pushes its own placeholder, but when two credentials of the same type
+push the same name, the first one in the profile's list wins. So for
+placeholder dispatch you set the env var manually before launching
+the workflow that should use the other credential:
 
 ```bash
 GITHUB_TOKEN=PH_gh_prod    clawpatrol run ./prod-job
@@ -187,7 +231,9 @@ profiles, so there's no dispatch problem.
 
 ## Where the real secret lives
 
-The gateway resolves a credential's secret bytes through three
+A credential with a `secret` block reads only its Kubernetes Secret
+(see [Kubernetes Secrets](#kubernetes-secrets)). For every other
+credential, the gateway resolves the secret bytes through three
 backends, in this order:
 
 1. **Dashboard** — values pasted into the credential's slot(s) in
@@ -227,6 +273,69 @@ ignores env fallbacks even for slots you didn't paste. So for
 multi-slot credentials like mTLS, paste every required slot through
 the same channel — mixing dashboard for `cert` and env for `key`
 will silently fall through to an empty key.
+
+### Kubernetes Secrets
+
+A gateway that runs in Kubernetes can read a credential's value from a
+Secret. Add a `secret "kubernetes"` block to the credential:
+
+```hcl
+credential "bearer_token" "github" {
+  endpoint = https.github
+
+  secret "kubernetes" {
+    name = "github"   # Secret name
+    key  = "token"    # key for the unnamed slot; default "value"
+  }
+}
+
+credential "mtls_credential" "corp-mtls" {
+  endpoint = https.internal
+
+  secret "kubernetes" {
+    name      = "corp-tls"
+    namespace = "clawpatrol"   # default: the gateway namespace
+    keys      = { cert = "tls.crt", key = "tls.key", ca = "ca.crt" }
+  }
+}
+```
+
+`keys` maps a slot name to a Secret key. A slot that is not in `keys`
+reads the key with the same name. The loader rejects the block on OAuth
+and Tailscale credentials, and on slots that the type does not declare.
+
+A credential with a `secret` block reads only that Secret. The gateway
+does not fall back to dashboard values or env vars for it, and the
+dashboard shows the credential as read-only. Credentials without the
+block keep the order above.
+
+The gateway reads each referenced Secret at start and then every
+`refresh_interval` (default 30s), and keeps the values in memory:
+
+```hcl
+gateway {
+  secrets {
+    kubernetes {
+      refresh_interval = "30s"
+    }
+  }
+}
+```
+
+A changed Secret takes effect without a restart. A deleted Secret leaves
+the credential with no value. If a read fails, the gateway keeps the last
+value and logs the error. `/readyz` returns 503 until every referenced
+Secret has been read once (or found missing).
+
+The gateway uses the bytes as they are. It does not remove a trailing
+newline. `kubectl create secret --from-file` and `echo` can add one, and
+a header value with a newline fails. Use `--from-literal`, `printf`, or an
+ExternalSecret.
+
+The gateway ServiceAccount needs `get` on each Secret. Limit the Role
+with `resourceNames`. See
+[`examples/kubernetes/gateway-secrets.yaml`](https://github.com/denoland/clawpatrol/blob/main/examples/kubernetes/gateway-secrets.yaml)
+for the Role, RoleBinding, and sample ExternalSecrets.
 
 ## Matching on credential in rules
 

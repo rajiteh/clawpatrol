@@ -98,6 +98,10 @@ type onboardRegistry struct {
 	// cannot be asserted by the node.
 	nodeIDByIP     map[string]string
 	knownDeviceIPs map[string]bool // all IPs present in devices table
+	// identityByIP holds the enrollment identity of enrolled peers, for
+	// brokered credentials. It is not persisted: enrollment reconcile
+	// fills it again at startup from wg_peers.
+	identityByIP map[string]peerIdentity
 	// resolveTriedAt caches the last time we asked tsnet WhoIs whether an
 	// unknown peer IP corresponds to a known device. Without it, traffic
 	// from any IP that genuinely has no devices-table mapping would
@@ -117,6 +121,7 @@ func newOnboardRegistry() *onboardRegistry {
 		extV6ByIP:        map[string]string{},
 		canonicalByAlias: map[string]string{},
 		nodeIDByIP:       map[string]string{},
+		identityByIP:     map[string]peerIdentity{},
 		knownDeviceIPs:   map[string]bool{},
 		resolveTriedAt:   map[string]time.Time{},
 	}
@@ -190,6 +195,29 @@ func (r *onboardRegistry) ProfileForIP(ip string) string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.profileByIP[ip]
+}
+
+// SetPeerIdentity records the enrollment identity of an enrolled peer.
+// An identity without a subject key is ignored. ForgetIP removes it.
+func (r *onboardRegistry) SetPeerIdentity(ip string, id peerIdentity) {
+	if id.SubjectKey == "" {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.identityByIP[ip] = id
+}
+
+// PeerIdentityForIP returns the enrollment identity of the peer on ip.
+// A peer that did not enroll has none.
+func (r *onboardRegistry) PeerIdentityForIP(ip string) (peerIdentity, bool) {
+	if r == nil {
+		return peerIdentity{}, false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	id, ok := r.identityByIP[ip]
+	return id, ok
 }
 
 // RegisterIPAlias maps alias to the same profile as canonical without
@@ -697,6 +725,7 @@ func (r *onboardRegistry) ForgetIP(ip string) {
 	delete(r.extV4ByIP, ip)
 	delete(r.extV6ByIP, ip)
 	delete(r.nodeIDByIP, ip)
+	delete(r.identityByIP, ip)
 	delete(r.knownDeviceIPs, ip)
 	// Drop the IP from the alias graph too — both as an alias and as a
 	// canonical. Otherwise a stale alias outlives the device and, after
@@ -1328,8 +1357,8 @@ func (w *webMux) retirePlaceholderForClaim(dc, realIP string) {
 	if w.g.agents != nil {
 		w.g.agents.Delete(placeholderID)
 	}
-	if w.g.db != nil {
-		_, _ = w.g.db.Exec("DELETE FROM peer_api_tokens WHERE peer_ip = ?", placeholderID)
+	if err := deletePeerAPITokensForIP(w.g.db, placeholderID); err != nil {
+		log.Printf("onboard: retire placeholder api tokens for %s: %v", placeholderID, err)
 	}
 }
 

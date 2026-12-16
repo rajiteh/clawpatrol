@@ -47,6 +47,11 @@ non-tailnet devices reach the gateway over Tailscale Funnel.
 Both blocks can coexist — peers from either transport land in the
 same MITM handler. Drop either block to disable that transport.
 
+For same-cluster Kubernetes deployments with stateless agent pods, use
+[Kubernetes Enrollment](/docs/kubernetes-enrollment/). That mode
+lets each pod self-register as a short-lived WireGuard peer using
+Kubernetes TokenReview while the execution container remains restricted.
+
 #### Required tailnet ACL
 
 The gateway routes client traffic by acting as their **Tailscale
@@ -141,6 +146,71 @@ clawpatrol gateway --set-dashboard-password '<password>' gateway.hcl
 clawpatrol gateway --reset-dashboard-password gateway.hcl
 ```
 
+### Single sign-on (OIDC)
+
+An `oidc {}` block replaces the root password with a login at your
+OpenID Connect provider (IdP). Access is decided by a groups claim in
+the ID token:
+
+```hcl
+gateway {
+  public_url = "https://clawpatrol.example.com"
+
+  oidc {
+    issuer         = "https://idp.example.com"
+    client_id      = "clawpatrol"
+    client_secret  = "{{secret:OIDC_CLIENT_SECRET}}" # optional
+    scopes         = ["openid", "email", "profile", "groups"]
+    groups_claim   = "groups"                     # default
+    allowed_groups = ["clawpatrol-operators"]
+  }
+}
+```
+
+Register `<public_url>/__oidc/callback` as the redirect URI at the
+IdP. `public_url` must be the URL browsers use to reach the dashboard.
+
+When the block is present:
+
+- `/__login` shows only a **Sign in with SSO** button. Password logins
+  and existing password sessions are refused.
+- A login passes when the groups claim contains any entry of
+  `allowed_groups`. The claim can be a string array or one string.
+  The gateway logs each denied login with the claim names the token
+  carried, so you can see when the IdP does not send the claim.
+- The dashboard records the `email` claim (skipped when
+  `email_verified` is false), else `preferred_username`, else `sub`,
+  as the operator identity, for example on HITL decisions.
+- Peer API tokens, device enrollment and the tailnet `operators`
+  allowlist work as before.
+
+Every login uses PKCE (S256). `client_secret` is optional: without it
+(and without `$CLAWPATROL_OIDC_CLIENT_SECRET`) the gateway is a public
+client. IdP settings for each mode:
+
+| IdP | Public client (no secret) | Confidential client |
+|-----|---------------------------|---------------------|
+| Keycloak | Client authentication off, PKCE method S256 | Client authentication on |
+| Okta | App type "Single-Page App" or "Native", PKCE required | App type "Web" |
+| Authentik, Dex | Public client | Confidential client |
+| Entra ID | Platform "Mobile and desktop", allow public client flows | Platform "Web" with a client secret |
+| Google | Not supported: Google always issues a secret | OAuth client type "Web application" |
+
+Sessions last `dashboard_session_ttl` (default 24h) from login. The
+gateway does not check the IdP again during a session, so removing a
+user from the allowed group takes effect at their next login. To end
+every OIDC session now, delete the rows from the state database:
+
+```bash
+sqlite3 <state_dir>/clawpatrol.db "DELETE FROM dashboard_sessions WHERE username LIKE 'oidc:%'"
+```
+
+**Break-glass:** if the IdP is down, remove the `oidc {}` block. The
+gateway reloads the config and the root password works again. If no
+root password exists yet, the first-run "set password" form opens to
+anyone who can reach the dashboard. Set one in advance with
+`--set-dashboard-password`.
+
 ### Where to bind the dashboard
 
 `gateway.dashboard_listen` is the dashboard's host-side HTTP bind.
@@ -217,6 +287,65 @@ path.
 so off-tailnet devices can join and OAuth callbacks can land. **The
 dashboard itself is not Funnel-reachable** — Funnel does not replace
 the tailnet (or SSH) path for operator access.
+
+## Use an external CA
+
+By default the gateway mints its MITM CA on first boot and stores it in
+`clawpatrol.db`. Each client then fetches it from `/ca.crt` at join
+time. To create the CA outside the gateway (for example with
+cert-manager) and bake it into client images, point the gateway at the
+PEM files:
+
+```hcl
+gateway {
+  ca_cert_file = "/etc/clawpatrol/ca/tls.crt"
+  ca_key_file  = "/etc/clawpatrol/ca/tls.key"
+}
+```
+
+The gateway reads both files on every boot. It does not store the key
+in the database. Rules for the files:
+
+- The cert file must hold exactly one certificate. That certificate
+  must be a CA with `certSign` key usage and be valid now. Use a
+  self-signed root. Clients trust only the certificate in the file, so
+  an intermediate does not work for OpenSSL-based clients.
+- The key must match the certificate, be unencrypted, and be PKCS#1,
+  PKCS#8 or SEC1 PEM.
+- Changes take effect on restart.
+
+A cert-manager self-signed root that fits these rules:
+
+```yaml
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: clawpatrol-ca
+spec:
+  isCA: true
+  commonName: clawpatrol gateway CA
+  secretName: clawpatrol-ca
+  duration: 87600h # 10y; clients must trust the new CA after a renewal
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+  issuerRef:
+    name: selfsigned
+    kind: ClusterIssuer
+```
+
+Mount the `clawpatrol-ca` Secret into the gateway and set the two paths
+to its `tls.crt` and `tls.key`. Put only `tls.crt` into client images.
+Then join with the fingerprint pinned, so the join fails if the gateway
+serves a different CA:
+
+```bash
+openssl x509 -in tls.crt -noout -fingerprint -sha256
+clawpatrol join --ca-fingerprint <fingerprint> <gateway-url>
+```
+
+Clients that joined with the CA from `clawpatrol.db` must join again.
+Removing both settings returns the gateway to the stored CA.
 
 ## Body size limits
 

@@ -802,7 +802,7 @@ func buildDiscoveryEnvVars(prof *config.CompiledProfile) []DiscoveryEnvVar {
 		if ep == nil {
 			continue
 		}
-		for _, ent := range ep.Credentials {
+		for _, ent := range profileEndpointEntities(prof, name) {
 			if ent == nil || ent.Symbol == nil || ent.Plugin == nil || credSeen[ent.Symbol.Name] {
 				continue
 			}
@@ -811,7 +811,7 @@ func buildDiscoveryEnvVars(prof *config.CompiledProfile) []DiscoveryEnvVar {
 			if !ok {
 				continue
 			}
-			for _, ev := range provider.EnvVars() {
+			for _, ev := range withProfilePlaceholder(prof, ent, provider.EnvVars()) {
 				add(ev.Name, ev.Value, ev.Description, ent.Plugin.Type)
 			}
 		}

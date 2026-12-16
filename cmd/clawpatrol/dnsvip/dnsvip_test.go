@@ -8,6 +8,7 @@ import (
 	"net/netip"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/miekg/dns"
@@ -206,7 +207,7 @@ func TestDNSARecordRoundTrip(t *testing.T) {
 	v4a, v6a := a.VIPsFor("a.example.com")
 	q := new(dns.Msg)
 	q.SetQuestion("a.example.com.", dns.TypeA)
-	resp := a.handleQuery(q, "")
+	resp := a.handleQuery(q, "", "")
 	if resp == nil || len(resp.Answer) != 1 {
 		t.Fatalf("A: expected 1 answer, got %v", resp)
 	}
@@ -216,7 +217,7 @@ func TestDNSARecordRoundTrip(t *testing.T) {
 	}
 
 	q.SetQuestion("a.example.com.", dns.TypeAAAA)
-	resp = a.handleQuery(q, "")
+	resp = a.handleQuery(q, "", "")
 	if resp == nil || len(resp.Answer) != 1 {
 		t.Fatalf("AAAA: expected 1 answer, got %v", resp)
 	}
@@ -227,7 +228,7 @@ func TestDNSARecordRoundTrip(t *testing.T) {
 
 	// Other types on intercepted names: NOERROR + empty.
 	q.SetQuestion("a.example.com.", dns.TypeMX)
-	resp = a.handleQuery(q, "")
+	resp = a.handleQuery(q, "", "")
 	if resp == nil || len(resp.Answer) != 0 || resp.Rcode != dns.RcodeSuccess {
 		t.Fatalf("MX on intercepted host: expected NOERROR + empty, got rcode=%d answers=%d", resp.Rcode, len(resp.Answer))
 	}
@@ -261,7 +262,7 @@ func TestInternalNameServedLocally(t *testing.T) {
 
 	q := new(dns.Msg)
 	q.SetQuestion(InternalHostname+".", dns.TypeA)
-	resp := a.handleQuery(q, "")
+	resp := a.handleQuery(q, "", "")
 	if resp == nil || !resp.Authoritative || len(resp.Answer) != 1 {
 		t.Fatalf("internal A: want 1 authoritative answer, got %v", resp)
 	}
@@ -270,7 +271,7 @@ func TestInternalNameServedLocally(t *testing.T) {
 	}
 
 	q.SetQuestion(InternalHostname+".", dns.TypeAAAA)
-	resp = a.handleQuery(q, "")
+	resp = a.handleQuery(q, "", "")
 	if resp == nil || len(resp.Answer) != 1 {
 		t.Fatalf("internal AAAA: want 1 answer, got %v", resp)
 	}
@@ -437,7 +438,7 @@ func TestForwardUpstreamSynthesisesA(t *testing.T) {
 	// dstIP is empty: if synthesis fails we'd fall to relayUpstream,
 	// which returns SERVFAIL for empty dstIP. Either an NXDOMAIN or
 	// a SERVFAIL would tell us the synth path didn't run.
-	resp := a.forwardUpstream(q, "")
+	resp := a.forwardUpstream(q, "", "")
 	if resp == nil {
 		t.Fatal("forwardUpstream returned nil")
 	}
@@ -469,7 +470,7 @@ func TestForwardUpstreamNXDomainOnUnresolvable(t *testing.T) {
 	}
 	q := new(dns.Msg)
 	q.SetQuestion("nothing-here.invalid.", dns.TypeA)
-	resp := a.forwardUpstream(q, "")
+	resp := a.forwardUpstream(q, "", "")
 	if resp == nil {
 		t.Fatal("forwardUpstream returned nil")
 	}
@@ -501,7 +502,7 @@ func TestWildcardLazyAllocation(t *testing.T) {
 	// First DNS query triggers a lazy allocation.
 	q := new(dns.Msg)
 	q.SetQuestion("s3.amazonaws.com.", dns.TypeA)
-	resp := a.handleQuery(q, "")
+	resp := a.handleQuery(q, "", "")
 	if resp == nil || len(resp.Answer) != 1 {
 		t.Fatalf("handleQuery for wildcard match: resp=%+v", resp)
 	}
@@ -528,7 +529,7 @@ func TestWildcardLazyAllocation(t *testing.T) {
 	// Different hostname under the same pattern gets its own VIP.
 	q2 := new(dns.Msg)
 	q2.SetQuestion("dynamodb.us-east-1.amazonaws.com.", dns.TypeA)
-	resp2 := a.handleQuery(q2, "")
+	resp2 := a.handleQuery(q2, "", "")
 	if resp2 == nil || len(resp2.Answer) != 1 {
 		t.Fatalf("second wildcard match: %+v", resp2)
 	}
@@ -630,7 +631,7 @@ func TestForwardUpstreamRelaysOtherTypes(t *testing.T) {
 	}
 	q := new(dns.Msg)
 	q.SetQuestion("example.com.", dns.TypeTXT)
-	resp := a.forwardUpstream(q, "")
+	resp := a.forwardUpstream(q, "", "")
 	if resp == nil {
 		t.Fatal("forwardUpstream returned nil")
 	}
@@ -658,7 +659,7 @@ func TestForwardUpstreamNodataForHTTPSAndSVCB(t *testing.T) {
 		q := new(dns.Msg)
 		q.SetQuestion("example.com.", qtype)
 		q.Id = 4242
-		resp := a.forwardUpstream(q, "")
+		resp := a.forwardUpstream(q, "", "")
 		if resp == nil {
 			t.Fatalf("%s: forwardUpstream returned nil", name)
 		}
@@ -689,7 +690,7 @@ func TestForwardUpstreamNodataForHTTPSAndSVCB(t *testing.T) {
 	}
 	q := new(dns.Msg)
 	q.SetQuestion("api.example.com.", dns.TypeHTTPS)
-	vipResp := a.handleQuery(q, "")
+	vipResp := a.handleQuery(q, "", "")
 	if vipResp.Rcode != dns.RcodeSuccess || len(vipResp.Answer) != 0 || len(vipResp.Ns) != 0 {
 		t.Fatalf("VIP'd HTTPS: rcode=%s answer=%d ns=%d, want NOERROR/0/0",
 			dns.RcodeToString[vipResp.Rcode], len(vipResp.Answer), len(vipResp.Ns))
@@ -867,5 +868,96 @@ func TestSynthNodataWhenAddressesDontMatchFamily(t *testing.T) {
 	}
 	if findSOA(resp) == nil {
 		t.Error("wrong-family NODATA must carry an SOA")
+	}
+}
+
+// TestRelayCheckGatesOtherTypes pins that a record type the gateway
+// does not answer itself reaches the agent's resolver only when the
+// relay check allows that address. A refused resolver gets SERVFAIL
+// and receives nothing.
+func TestRelayCheckGatesOtherTypes(t *testing.T) {
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	t.Cleanup(func() { _ = pc.Close() })
+	_, port, _ := net.SplitHostPort(pc.LocalAddr().String())
+	prev := relayUpstreamPort
+	relayUpstreamPort = port
+	t.Cleanup(func() { relayUpstreamPort = prev })
+
+	var hits atomic.Int32
+	go func() {
+		buf := make([]byte, 4096)
+		for {
+			n, src, err := pc.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			hits.Add(1)
+			q := new(dns.Msg)
+			if q.Unpack(buf[:n]) != nil {
+				continue
+			}
+			r := new(dns.Msg)
+			r.SetReply(q)
+			r.Answer = append(r.Answer, &dns.TXT{
+				Hdr: dns.RR_Header{Name: q.Question[0].Name, Rrtype: dns.TypeTXT, Class: dns.ClassINET, Ttl: 30},
+				Txt: []string{"relayed"},
+			})
+			out, _ := r.Pack()
+			_, _ = pc.WriteTo(out, src)
+		}
+	}()
+
+	a, err := New(testDB(t), DefaultCIDR4, DefaultCIDR6)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	var checked []string
+	refuse := true
+	a.SetRelayCheck(func(peer, dstIP string) error {
+		checked = append(checked, peer+">"+dstIP)
+		if refuse {
+			return fmt.Errorf("%s is loopback", dstIP)
+		}
+		return nil
+	})
+	q := new(dns.Msg)
+	q.SetQuestion("example.com.", dns.TypeTXT)
+
+	resp := a.forwardUpstream(q, "127.0.0.1", "10.55.0.2")
+	if resp.Rcode != dns.RcodeServerFailure {
+		t.Fatalf("refused resolver: rcode = %s, want SERVFAIL", dns.RcodeToString[resp.Rcode])
+	}
+	if hits.Load() != 0 {
+		t.Fatalf("refused resolver received %d queries, want 0", hits.Load())
+	}
+	if len(checked) != 1 || checked[0] != "10.55.0.2>127.0.0.1" {
+		t.Fatalf("relay check saw %v, want [10.55.0.2>127.0.0.1]", checked)
+	}
+
+	refuse = false
+	resp = a.forwardUpstream(q, "127.0.0.1", "")
+	if resp.Rcode != dns.RcodeSuccess || len(resp.Answer) != 1 {
+		t.Fatalf("allowed resolver: rcode = %s, answers = %d, want NOERROR with 1 answer",
+			dns.RcodeToString[resp.Rcode], len(resp.Answer))
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("allowed resolver received %d queries, want 1", hits.Load())
+	}
+
+	// A and AAAA never consult the check: the gateway answers them.
+	checked = nil
+	restore := lookupIP
+	t.Cleanup(func() { lookupIP = restore })
+	lookupIP = func(context.Context, string, string) ([]net.IP, error) {
+		return []net.IP{net.ParseIP("192.0.2.7")}, nil
+	}
+	qa := new(dns.Msg)
+	qa.SetQuestion("example.com.", dns.TypeA)
+	_ = a.forwardUpstream(qa, "127.0.0.1", "")
+	if len(checked) != 0 {
+		t.Fatalf("A query consulted the relay check: %v", checked)
 	}
 }
