@@ -218,6 +218,65 @@ so off-tailnet devices can join and OAuth callbacks can land. **The
 dashboard itself is not Funnel-reachable** — Funnel does not replace
 the tailnet (or SSH) path for operator access.
 
+## Use an external CA
+
+By default the gateway mints its MITM CA on first boot and stores it in
+`clawpatrol.db`. Each client then fetches it from `/ca.crt` at join
+time. To create the CA outside the gateway (for example with
+cert-manager) and bake it into client images, point the gateway at the
+PEM files:
+
+```hcl
+gateway {
+  ca_cert_file = "/etc/clawpatrol/ca/tls.crt"
+  ca_key_file  = "/etc/clawpatrol/ca/tls.key"
+}
+```
+
+The gateway reads both files on every boot. It does not store the key
+in the database. Rules for the files:
+
+- The cert file must hold exactly one certificate. That certificate
+  must be a CA with `certSign` key usage and be valid now. Use a
+  self-signed root. Clients trust only the certificate in the file, so
+  an intermediate does not work for OpenSSL-based clients.
+- The key must match the certificate, be unencrypted, and be PKCS#1,
+  PKCS#8 or SEC1 PEM.
+- Changes take effect on restart.
+
+A cert-manager self-signed root that fits these rules:
+
+```yaml
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: clawpatrol-ca
+spec:
+  isCA: true
+  commonName: clawpatrol gateway CA
+  secretName: clawpatrol-ca
+  duration: 87600h # 10y; clients must trust the new CA after a renewal
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+  issuerRef:
+    name: selfsigned
+    kind: ClusterIssuer
+```
+
+Mount the `clawpatrol-ca` Secret into the gateway and set the two paths
+to its `tls.crt` and `tls.key`. Put only `tls.crt` into client images.
+Then join with the fingerprint pinned, so the join fails if the gateway
+serves a different CA:
+
+```bash
+openssl x509 -in tls.crt -noout -fingerprint -sha256
+clawpatrol join --ca-fingerprint <fingerprint> <gateway-url>
+```
+
+Clients that joined with the CA from `clawpatrol.db` must join again.
+Removing both settings returns the gateway to the stored CA.
+
 ## Body size limits
 
 The gateway buffers request and response bodies for two independent
