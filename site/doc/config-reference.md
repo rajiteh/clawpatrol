@@ -124,7 +124,7 @@ Names a set of credentials. Profiles bind to dashboard owners; an owner's profil
 
 | Attribute | Type | Required | Description |
 |-----------|------|----------|-------------|
-| `credentials` | `[]credential` | yes | Bare-name credential references, or `{ credential = name, <disambiguator> = "..." }` object entries for multi-credential dispatch (e.g. `placeholder` for header-token credentials). |
+| `credentials` | `[]credential` | yes | Bare-name credential references, or `{ credential = name, <disambiguator> = "..." }` object entries that set a dispatch field such as `placeholder`. A credential with a `placeholder` injects only for requests that carry it; other requests go upstream unchanged. |
 
 ```hcl
 profile "default" {
