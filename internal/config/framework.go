@@ -36,11 +36,19 @@ func extractFramework(body hcl.Body, kind Kind, evalCtx *hcl.EvalContext, table 
 			Required: !s.Optional,
 		})
 	}
+	if kind == KindCredential {
+		schema.Blocks = append(schema.Blocks, secretBlockSchema)
+	}
 	content, remain, diags := body.PartialContent(schema)
 	fw := FrameworkAttrs{
 		Refs:     map[string]string{},
 		RefLists: map[string][]string{},
 		Strings:  map[string]string{},
+	}
+	if kind == KindCredential {
+		ref, d := decodeSecretBlocks(content.Blocks.OfType(secretBlockSchema.Type), evalCtx)
+		diags = append(diags, d...)
+		fw.Secret = ref
 	}
 	for _, s := range specs {
 		attr, ok := content.Attributes[s.Name]
