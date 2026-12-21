@@ -54,6 +54,9 @@ func dumpSettings(s *GatewaySettings) map[string]any {
 	}
 	setStr("session_keep", s.SessionKeep)
 	setStr("actions_keep", s.ActionsKeep)
+	if s.AuditLog != nil {
+		out["audit_log"] = dumpAuditLog(s.AuditLog)
+	}
 	if s.Limits != nil {
 		bl := map[string]any{}
 		if s.Limits.BodyBuffer != "" {
