@@ -441,8 +441,13 @@ type Gateway struct {
 	// secrets hands credential plugins the secret bytes they inject
 	// at request time. gatewaySecretStore stacks the credential_secrets
 	// table (dashboard slots), OAuthRegistry (refreshed access tokens),
-	// and CLAWPATROL_SECRET_<NAME> env vars in that priority.
+	// and CLAWPATROL_SECRET_<NAME> env vars in that priority. A credential
+	// with a `secret "kubernetes"` block reads only k8sSecrets.
 	secrets runtime.SecretStore
+	// k8sSecrets holds the Kubernetes Secrets that credential `secret`
+	// blocks reference. Always set; it does nothing when no credential
+	// has such a block.
+	k8sSecrets *k8sSecretSource
 	// connIdx maps WG-forwarder dstIPs back to the endpoint that
 	// claims them — populated by every endpoint plugin whose body
 	// implements runtime.ConnRouter (postgres today, future binary
@@ -1014,6 +1019,13 @@ func (g *Gateway) reloadConfigFromFileLocked(path string) error {
 	next, policy, err := loadConfig(path)
 	if err != nil {
 		return err
+	}
+	if err := checkK8sSecretsEnv(policy); err != nil {
+		return err
+	}
+	if g.k8sSecrets != nil {
+		g.k8sSecrets.SetPolicy(policy, next.KubernetesSecretsRefresh())
+		warnShadowedCredentialSecrets(g.db, g.k8sSecrets, policy)
 	}
 	g.policy.Store(policy)
 	registerOAuthCredentials(g.oauth, policy)
@@ -3215,7 +3227,7 @@ func (g *Gateway) mitmHTTPSWithCertHost(c net.Conn, host, certHost string, ep *c
 				if err != nil {
 					log.Printf("secret %s: %v — forwarding without injection", cc.Credential.Symbol.Name, err)
 				} else if len(sec.Bytes) == 0 && len(sec.Extras) == 0 {
-					log.Printf("secret %s: not configured (set CLAWPATROL_SECRET_%s)", cc.Credential.Symbol.Name, secretEnvName(cc.Credential.Symbol.Name))
+					logSecretNotConfigured(g.k8sSecrets, cc.Credential.Symbol.Name)
 				} else {
 					// SignHTTPRequest takes precedence over InjectHTTP:
 					// signing schemes (SigV4) read the endpoint to
@@ -3938,7 +3950,15 @@ func runGateway(args []string) {
 	} else {
 		log.Printf("config: read-only (the dashboard cannot edit gateway.hcl)")
 	}
-	g.secrets = newGatewaySecretStore(db, oauthReg)
+	if err := checkK8sSecretsEnv(policy); err != nil {
+		log.Fatalf("secrets: %v", err)
+	}
+	g.k8sSecrets = newK8sSecretSource(func() (k8sSecretGetter, error) { return g.sharedK8sClient() })
+	g.k8sSecrets.onChange = g.verifyK8sCredential
+	g.k8sSecrets.SetPolicy(policy, cfg.KubernetesSecretsRefresh())
+	g.secrets = newGatewaySecretStore(db, oauthReg, g.k8sSecrets)
+	warnShadowedCredentialSecrets(db, g.k8sSecrets, policy)
+	go g.k8sSecrets.Run(context.Background())
 	g.hitl.asyncGrantResolver = g.resolveAsyncHITLGrant
 	g.hitl.pendingMessageUpdater = g.updatePendingHITLMessage
 	g.tunnels = NewTunnelManager(g.secrets, stateDir)

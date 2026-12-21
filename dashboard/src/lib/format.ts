@@ -131,3 +131,27 @@ export function statusColorClass(status: string | undefined): string {
       return "text-text-muted";
   }
 }
+
+// sourceLabel names where a read-only credential gets its value.
+export function sourceLabel(i: { source?: { secret: string } | null }): string {
+  return i.source ? "Kubernetes Secret " + i.source.secret : "";
+}
+
+// sourceStatus is the status line for a credential that reads a
+// Kubernetes Secret, or "" for other credentials.
+export function sourceStatus(
+  i: {
+    source?: { pending?: boolean; missing?: boolean; fetched_at?: number; error?: string } | null;
+    verify_error?: string;
+  },
+  connected: boolean,
+): string {
+  const s = i.source;
+  if (!s) return "";
+  if (s.pending) return s.error ? "cannot read Secret: " + s.error : "reading Secret";
+  if (s.missing) return "Secret not found";
+  if (i.verify_error && !connected) return "verification failed: " + i.verify_error;
+  const read = s.fetched_at ? "read " + fmtDateTime(s.fetched_at * 1000) : "";
+  const base = connected ? read || "connected" : "Secret has no value for this credential";
+  return s.error ? base + " · last read failed: " + s.error : base;
+}
