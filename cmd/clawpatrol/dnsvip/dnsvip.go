@@ -156,13 +156,15 @@ type Allocator struct {
 
 	// relayCheck decides the agent-chosen resolver before
 	// relayUpstream dials it. Nil allows every resolver.
-	relayCheck func(dstIP string) error
+	relayCheck func(peer, dstIP string) error
 }
 
 // SetRelayCheck installs the check relayUpstream runs on the resolver
-// address the agent addressed. A non-nil error answers SERVFAIL and
-// sends nothing. Call it before the allocator serves queries.
-func (a *Allocator) SetRelayCheck(check func(dstIP string) error) {
+// address the agent addressed. peer is the source address of the
+// query, "" when the transport does not give one. A non-nil error
+// answers SERVFAIL and sends nothing. Call it before the allocator
+// serves queries.
+func (a *Allocator) SetRelayCheck(check func(peer, dstIP string) error) {
 	a.relayCheck = check
 }
 
@@ -576,6 +578,7 @@ func (a *Allocator) VIPsFor(hostname string) (netip.Addr, netip.Addr) {
 // only the names it has policy for.
 func (a *Allocator) ServeUDP(c net.Conn, dstIP string) {
 	defer func() { _ = c.Close() }()
+	peer := remoteIP(c)
 	buf := make([]byte, 4096)
 	for {
 		_ = c.SetReadDeadline(time.Now().Add(60 * time.Second))
@@ -583,7 +586,7 @@ func (a *Allocator) ServeUDP(c net.Conn, dstIP string) {
 		if err != nil {
 			return
 		}
-		resp := a.handleWire(buf[:n], dstIP)
+		resp := a.handleWire(buf[:n], dstIP, peer)
 		if resp == nil {
 			continue
 		}
@@ -596,6 +599,7 @@ func (a *Allocator) ServeUDP(c net.Conn, dstIP string) {
 // agent closes (DNS-over-TCP supports pipelining).
 func (a *Allocator) ServeTCP(c net.Conn, dstIP string) {
 	defer func() { _ = c.Close() }()
+	peer := remoteIP(c)
 	hdr := make([]byte, 2)
 	for {
 		_ = c.SetReadDeadline(time.Now().Add(60 * time.Second))
@@ -610,7 +614,7 @@ func (a *Allocator) ServeTCP(c net.Conn, dstIP string) {
 		if _, err := io.ReadFull(c, body); err != nil {
 			return
 		}
-		resp := a.handleWire(body, dstIP)
+		resp := a.handleWire(body, dstIP, peer)
 		if resp == nil {
 			continue
 		}
@@ -627,13 +631,13 @@ func (a *Allocator) ServeTCP(c net.Conn, dstIP string) {
 // bytes — the on-the-wire return value, ready to ship. A nil return
 // means we couldn't even build a SERVFAIL (parse failure of the
 // agent's bytes is the only path) and the caller should drop.
-func (a *Allocator) handleWire(in []byte, dstIP string) []byte {
+func (a *Allocator) handleWire(in []byte, dstIP, peer string) []byte {
 	q := new(dns.Msg)
 	if err := q.Unpack(in); err != nil {
 		log.Printf("dnsvip: parse query: %v", err)
 		return nil
 	}
-	resp := a.handleQuery(q, dstIP)
+	resp := a.handleQuery(q, dstIP, peer)
 	if resp == nil {
 		return nil
 	}
@@ -649,7 +653,7 @@ func (a *Allocator) handleWire(in []byte, dstIP string) []byte {
 // the response datagram ready to send, or nil on parse error. Used by the
 // exit-node UDP DNS listener; callers write the returned bytes directly.
 func (a *Allocator) HandlePacket(in []byte, origDstIP string) []byte {
-	return a.handleWire(in, origDstIP)
+	return a.handleWire(in, origDstIP, "")
 }
 
 // handleQuery is the actual responder. Splits intercepted from
@@ -658,7 +662,7 @@ func (a *Allocator) HandlePacket(in []byte, origDstIP string) []byte {
 // verbatim. A query for a known hostname's "wrong" type (e.g. MX) is
 // answered NOERROR + empty so resolvers don't loop into upstream and
 // learn the real address.
-func (a *Allocator) handleQuery(q *dns.Msg, dstIP string) *dns.Msg {
+func (a *Allocator) handleQuery(q *dns.Msg, dstIP, peer string) *dns.Msg {
 	if len(q.Question) == 0 {
 		return errorResp(q, dns.RcodeFormatError)
 	}
@@ -670,7 +674,7 @@ func (a *Allocator) handleQuery(q *dns.Msg, dstIP string) *dns.Msg {
 		}
 	}
 	if !intercept {
-		return a.forwardUpstream(q, dstIP)
+		return a.forwardUpstream(q, dstIP, peer)
 	}
 	resp := new(dns.Msg)
 	resp.SetReply(q)
@@ -807,7 +811,7 @@ func (a *Allocator) lazyAllocateForPattern(hostname string) bool {
 // no family is NXDOMAIN — the latter two carrying an SOA so they
 // negative-cache. The relay path collapses any failure to SERVFAIL
 // ("upstream unreachable").
-func (a *Allocator) forwardUpstream(q *dns.Msg, dstIP string) *dns.Msg {
+func (a *Allocator) forwardUpstream(q *dns.Msg, dstIP, peer string) *dns.Msg {
 	if len(q.Question) == 0 {
 		return errorResp(q, dns.RcodeFormatError)
 	}
@@ -821,7 +825,7 @@ func (a *Allocator) forwardUpstream(q *dns.Msg, dstIP string) *dns.Msg {
 		return nodataResponse(q)
 	default:
 		if dstIP != "" && a.relayCheck != nil {
-			if err := a.relayCheck(dstIP); err != nil {
+			if err := a.relayCheck(peer, dstIP); err != nil {
 				log.Printf("dnsvip: relay to %s refused: %v", dstIP, err)
 				return errorResp(q, dns.RcodeServerFailure)
 			}
@@ -842,6 +846,9 @@ func nodataResponse(q *dns.Msg) *dns.Msg {
 	r.RecursionAvailable = true
 	return r
 }
+
+// synthTTL is the TTL of every A and AAAA answer synthIPResponse builds.
+const synthTTL = 30
 
 // synthIPResponse resolves the query name via the gateway's host
 // resolver and builds an A or AAAA response. network is "ip4" or
@@ -890,21 +897,28 @@ func synthIPResponse(q *dns.Msg, network string) *dns.Msg {
 	resp := new(dns.Msg)
 	resp.SetReply(q)
 	resp.RecursionAvailable = true
+	var answered []netip.Addr
 	for _, ip := range ips {
 		hdr := dns.RR_Header{
 			Name:   qd.Name,
 			Rrtype: qd.Qtype,
 			Class:  dns.ClassINET,
-			Ttl:    30,
+			Ttl:    synthTTL,
 		}
 		switch qd.Qtype {
 		case dns.TypeA:
 			if ip4 := ip.To4(); ip4 != nil {
 				resp.Answer = append(resp.Answer, &dns.A{Hdr: hdr, A: ip4})
+				if a, ok := netip.AddrFromSlice(ip4); ok {
+					answered = append(answered, a)
+				}
 			}
 		case dns.TypeAAAA:
 			if ip4 := ip.To4(); ip4 == nil {
 				resp.Answer = append(resp.Answer, &dns.AAAA{Hdr: hdr, AAAA: ip})
+				if a, ok := netip.AddrFromSlice(ip.To16()); ok {
+					answered = append(answered, a)
+				}
 			}
 		}
 	}
@@ -913,6 +927,9 @@ func synthIPResponse(q *dns.Msg, network string) *dns.Msg {
 		// NODATA with a synthetic SOA so the negative result caches.
 		return negResponse(q, dns.RcodeSuccess)
 	}
+	// The name-to-address pairs are the gateway's own answer, so they
+	// label later flows to these addresses (see NameCache).
+	Record(name, answered, synthTTL)
 	return resp
 }
 
@@ -934,6 +951,18 @@ func relayUpstream(q *dns.Msg, dstIP string) *dns.Msg {
 		return errorResp(q, dns.RcodeServerFailure)
 	}
 	return in
+}
+
+// remoteIP is the source address of a conn, "" when it has none.
+func remoteIP(c net.Conn) string {
+	if c.RemoteAddr() == nil {
+		return ""
+	}
+	host, _, err := net.SplitHostPort(c.RemoteAddr().String())
+	if err != nil {
+		return ""
+	}
+	return host
 }
 
 func errorResp(q *dns.Msg, rcode int) *dns.Msg {

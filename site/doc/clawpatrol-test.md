@@ -159,7 +159,7 @@ the log.
 
 Each fixture has two top-level keys: `action` is the recorded request (what the
 agent did); `match` is the assertion (what the rule engine should produce for
-that action). Exactly one facet block (`http` / `k8s` / `sql` / `ssh`) lives
+that action). Exactly one facet block (`http` / `k8s` / `sql` / `ssh` / `net`) lives
 under `action`, carrying that facet’s vocabulary — the same fields your CEL rule
 conditions read.
 
@@ -256,6 +256,39 @@ carries no extra field. See [rules.md](rules.md), ssh family scope, for what the
 facet does and doesn't cover (notably: deny `pty`, not `shell`, to block
 interactive sessions; `ssh.stdin` pre-gates a piped script before it runs).
 
+### Net
+
+```json
+{
+  "action": {
+    "peer_ip": "10.55.0.2",
+    "profile": "default",
+    "net": {
+      "proto": "tcp",
+      "dst_ip": "203.0.113.5",
+      "dst_port": 443,
+      "dst_host": "files.pypi.org"
+    }
+  },
+  "match": {
+    "verdict": "allow",
+    "rule": "egress-allow",
+    "endpoint": "net.egress"
+  }
+}
+```
+
+A `net` action is one relayed flow. `proto` (`tcp` or `udp`), `dst_ip` and
+`dst_port` are required. `dst_hosts` holds the names the gateway's DNS recorded
+for the address, and `dst_host` is the name the rules saw first (the SNI on port
+443). Either one fills in the other when it is missing. `action.profile` names
+the peer's profile, and the runner evaluates the `net` rules of that profile. It
+is required when the config declares profiles. A `net` action has no `host` and
+no `credential`. `match.verdict` is `allow` or `deny`. A flow no rule allows is
+denied by default; its fixture has `"verdict": "deny"` and no `rule` or
+`endpoint`. A fixture for a `deny` rule names that rule. The policy must declare
+a `net` endpoint, and the fixture's profile must reach one.
+
 ### Shared hosts: pinning the endpoint
 
 If two endpoints both claim the same host — common with `api.anthropic.com`,
@@ -310,7 +343,8 @@ replay.
   when `match.endpoint` is absent. Required for SQL (no URL at the wire level).
 - `credential`, `peer_ip` — optional, mirror the gateway’s request-level
   scalars.
-- Exactly one facet block — `http`, `k8s`, `sql`, or `ssh`.
+- `profile`: the peer's profile, for a `net` action only.
+- Exactly one facet block — `http`, `k8s`, `sql`, `ssh`, or `net`.
 
 ### Facet vocabulary
 
@@ -320,8 +354,10 @@ replay.
 | `k8s`  | `verb`, `resource`, `namespace`, `name`, `params`                                                     |
 | `sql`  | `statement` (required); `verb`, `tables`, `functions` (optional, derived from `statement` if omitted) |
 | `ssh`  | `verb` (required); `command`, `subsystem`, `forward_host`, `forward_port`, `user`, `stdin`             |
+| `net`  | `proto`, `dst_ip`, `dst_port` (required); `dst_host`, `dst_hosts`                                     |
 
-Every field is optional except SQL’s `statement` and SSH’s `verb`. Missing fields default to zero
+Every field is optional except SQL’s `statement`, SSH’s `verb`, and the three
+required `net` fields. Missing fields default to zero
 values — rules that match on them just return false. Fixtures that include the
 full struct are accepted; explicit values take precedence over derivation.
 
