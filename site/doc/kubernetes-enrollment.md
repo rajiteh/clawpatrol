@@ -590,7 +590,8 @@ the requests of that session, also after the Pod is reaped.
 
 A session ends `missing` when the gateway starts and the peer is gone. The
 actions sweep deletes an ended session after `actions_keep` when no request
-row refers to it.
+row refers to it. To keep the trail longer, export it with
+[`audit_log`](configure-gateway.md#audit-log-export).
 
 ## Deployment hardening
 
