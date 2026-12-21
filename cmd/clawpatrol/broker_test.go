@@ -377,6 +377,14 @@ func TestCheckBrokerSlots(t *testing.T) {
 	if missing == nil || *missing != "" {
 		t.Fatalf("missing = %v, want the unnamed slot", missing)
 	}
+	_, missing, _ = checkBrokerSlots(broker.Grant{Value: []byte{}, Extras: map[string]string{"a": "1", "b": "2"}}, slots)
+	if missing == nil || *missing != "" {
+		t.Fatalf("missing = %v, want the empty unnamed slot", missing)
+	}
+	_, missing, _ = checkBrokerSlots(broker.Grant{Value: []byte("v"), Extras: map[string]string{"a": "1", "b": ""}}, slots)
+	if missing == nil || *missing != "b" {
+		t.Fatalf("missing = %v, want the empty slot b", missing)
+	}
 	got, _, dropped = checkBrokerSlots(broker.Grant{Value: []byte("v"), Extras: map[string]string{"a": "1"}}, []string{"a"})
 	if got.Value != nil || len(dropped) != 1 || dropped[0] != "value" {
 		t.Fatalf("value not dropped: %+v %q", got, dropped)
