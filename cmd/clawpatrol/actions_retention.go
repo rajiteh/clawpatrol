@@ -53,6 +53,7 @@ func (g *Gateway) startActionsSweeper(defaultKeep time.Duration) {
 // sweeps everything without an explicit override — including rows whose
 // endpoint is NULL/empty (internal traffic, passthrough).
 func (g *Gateway) sweepActions(defaultKeep time.Duration) {
+	defer g.sweepPeerHistory(defaultKeep)
 	now := time.Now()
 	var overrides []string // endpoint names carrying an explicit retention
 
