@@ -20,6 +20,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
@@ -1047,6 +1048,9 @@ func (g *Gateway) reloadConfigFromFileLocked(path string) error {
 	// Tailscale process / log_path changes are still restart-only.
 	if prev := g.cfg.Load(); prev != nil && prev.LogPath() != next.LogPath() {
 		log.Printf("config reload: log_path changed to %q; takes effect on restart", next.LogPath())
+	}
+	if prev := g.cfg.Load(); prev != nil && !reflect.DeepEqual(prev.AuditLog(), next.AuditLog()) {
+		log.Printf("config reload: audit_log changed; takes effect on restart")
 	}
 	if prev := g.cfg.Load(); prev != nil && prev.Join().WGMTU != next.Join().WGMTU {
 		log.Printf("config reload: wireguard.mtu changed to %d; takes effect on restart", next.Join().WGMTU)
@@ -3955,6 +3959,7 @@ func runGateway(args []string) {
 		onboard:   newOnboardRegistry(),
 	}
 	sink.SetPeerLookup(g.peerForEvent)
+	startAuditLog(cfg, sink)
 	g.cfg.Store(cfg)
 	// A tunnel plugin opens its transport through the gateway's brokered
 	// dial (HostTunnel.DialUpstream); when the tunnel has no `via` parent

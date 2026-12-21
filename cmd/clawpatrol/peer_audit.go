@@ -183,6 +183,7 @@ func (g *Gateway) startPeerSession(p enrolledPeer, at time.Time) {
 		return
 	}
 	g.peerAudit.setOpen(&peerSession{peer: peerFromEnrolled(id, p), ip: p.PeerIP, pubkey: p.PubKeyHex, started: at})
+	g.auditPeerSessionStart(id, p, at)
 }
 
 // endPeerSession closes the session open on ip, if any.
@@ -190,6 +191,7 @@ func (g *Gateway) endPeerSession(ip, reason string, at time.Time) {
 	if g == nil || g.db == nil || ip == "" {
 		return
 	}
+	g.auditPeerSessionsEnding(ip, reason, at)
 	if _, err := g.db.Exec(`UPDATE enrolled_peer_history SET ended_ns = ?, end_reason = ?
 		WHERE peer_ip = ? AND ended_ns IS NULL`, at.UnixNano(), reason, ip); err != nil {
 		log.Printf("peer audit: end session for %s: %v", ip, err)
