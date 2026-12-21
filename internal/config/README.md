@@ -191,6 +191,7 @@ how-to-inject parameters.
 | `bearer_token` | `Authorization: Bearer <secret>` |
 | `cookie_token` | `Cookie: <cookie_name>=<secret>` |
 | `header_token` | `<header>: <prefix><secret>` |
+| `header_tokens` | `<header>: <secret>` (multiple headers, named slots) |
 | `mtls_credential` | client cert in upstream TLS handshake |
 | `postgres_credential` | postgres StartupMessage password swap |
 | `anthropic_manual_key` | `x-api-key: <secret>` |
