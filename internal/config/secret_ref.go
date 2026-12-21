@@ -103,10 +103,14 @@ const BrokerMaxSlots = 16
 // BrokeredCredentialTypes are the credential types that can use a
 // broker source. Each injects through InjectHTTP and reads only
 // Secret.Bytes and the Secret.Extras keys that its slots name.
+// basic_auth reads the grant value as the password. header_tokens reads
+// one extras key for each slot.
 var BrokeredCredentialTypes = map[string]bool{
-	"github_oauth": true,
-	"bearer_token": true,
-	"header_token": true,
+	"github_oauth":  true,
+	"bearer_token":  true,
+	"header_token":  true,
+	"basic_auth":    true,
+	"header_tokens": true,
 }
 
 // decodeSecretBlocks decodes the `secret` blocks peeled off a credential

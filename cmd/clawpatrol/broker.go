@@ -452,8 +452,8 @@ func grantSlotNames(g broker.Grant) []string {
 }
 
 // checkBrokerSlots maps a grant onto the declared slots. It returns the
-// grant with only the declared slots, the first missing slot (nil when
-// none) and the names of dropped undeclared values.
+// grant with only the declared slots, the first missing or empty slot
+// (nil when none) and the names of dropped undeclared values.
 func checkBrokerSlots(g broker.Grant, slots []string) (broker.Grant, *string, []string) {
 	declared := map[string]bool{}
 	for _, slot := range slots {
@@ -461,12 +461,12 @@ func checkBrokerSlots(g broker.Grant, slots []string) (broker.Grant, *string, []
 	}
 	for _, slot := range slots {
 		if slot == "" {
-			if g.Value == nil {
+			if len(g.Value) == 0 {
 				return broker.Grant{}, &slot, nil
 			}
 			continue
 		}
-		if _, ok := g.Extras[slot]; !ok {
+		if g.Extras[slot] == "" {
 			return broker.Grant{}, &slot, nil
 		}
 	}
