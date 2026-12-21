@@ -564,9 +564,33 @@ devices. Their device page shows:
 The profile is read-only because it comes from the Pod label. Manual deletion
 is hidden because enrolled peers are managed by deregistration and the reaper.
 
-Request history is keyed by peer IP. The gateway assigns addresses next-fit,
-so an address that a Pod releases is reused only after the rest of the subnet.
-A new Pod that gets a reused address can still see the earlier Pod's history.
+The device page lists requests by peer IP. The gateway assigns addresses
+next-fit, so an address that a Pod releases is reused only after the rest of
+the subnet. A new Pod that gets a reused address can still show the earlier
+Pod's requests on its device page. Each request row shows the identity of
+the peer that sent it, so you can tell them apart.
+
+### Peer history
+
+The gateway records each enrollment session, from register to deregister,
+reap or replacement. The record keeps the identity after the peer and its
+device row are gone:
+
+- subject, display name, owner and profile,
+- authorizer and its metadata (Pod name, namespace, UID, ServiceAccount and
+  node),
+- peer IP and WireGuard public key, and
+- start time, end time and end reason (`reaped`, `deregistered`, `replaced`,
+  `reregistered`, `removed` or `missing`).
+
+Each request row stores its session. The request list and the request detail
+page show the peer identity. **Devices → Peer history** lists all sessions,
+with search and an open/ended filter. A session page shows the identity and
+the requests of that session, also after the Pod is reaped.
+
+A session ends `missing` when the gateway starts and the peer is gone. The
+actions sweep deletes an ended session after `actions_keep` when no request
+row refers to it.
 
 ## Deployment hardening
 

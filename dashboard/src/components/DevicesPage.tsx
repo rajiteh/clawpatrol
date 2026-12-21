@@ -23,9 +23,17 @@ export function DevicesPage({
       <PageTitle
         trail={[{ label: "Devices" }]}
         actions={
-          <Button variant="normal" size="sm" onClick={() => setShowAdd(true)}>
-            Add device
-          </Button>
+          <>
+            <a
+              href="#/peers"
+              className="text-sm text-text-muted underline underline-offset-2 hover:text-text"
+            >
+              Peer history
+            </a>
+            <Button variant="normal" size="sm" onClick={() => setShowAdd(true)}>
+              Add device
+            </Button>
+          </>
         }
       />
       <section className="bg-canvas border-1.5 border-navy overflow-hidden">

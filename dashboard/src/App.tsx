@@ -10,6 +10,8 @@ import { HITLBar } from "./components/HITLBar";
 import { LiveRequests } from "./components/LiveRequests";
 import { Main } from "./components/Main";
 import { OnboardPage } from "./components/OnboardPage";
+import { PeerHistoryPage } from "./components/PeerHistoryPage";
+import { PeerSessionPage } from "./components/PeerSessionPage";
 import { PageTitle } from "./components/PageTitle";
 import { PluginsPage } from "./components/PluginsPage";
 import { RequestDetailPage } from "./components/RequestDetailPage";
@@ -30,6 +32,8 @@ type Route =
   | { name: "analytics"; ip?: string }
   | { name: "onboard"; code: string }
   | { name: "request"; id: string }
+  | { name: "peers" }
+  | { name: "peer-session"; id: string }
   | { name: "settings" }
   | { name: "plugins" }
   | { name: "account" };
@@ -45,6 +49,9 @@ function parseRoute(): Route {
     };
   const r = h.match(/^#\/request\/([^/]+)$/);
   if (r) return { name: "request", id: decodeURIComponent(r[1]) };
+  if (h === "#/peers") return { name: "peers" };
+  const ps = h.match(/^#\/peer-session\/([^/]+)$/);
+  if (ps) return { name: "peer-session", id: decodeURIComponent(ps[1]) };
   if (h === "#/settings") return { name: "settings" };
   if (h === "#/plugins") return { name: "plugins" };
   if (h === "#/devices") return { name: "devices" };
@@ -130,6 +137,10 @@ export default function App() {
         <AnalyticsPage ip={route.ip} agents={agents} />
       ) : route.name === "request" ? (
         <RequestDetailPage id={route.id} agents={agents} />
+      ) : route.name === "peers" ? (
+        <PeerHistoryPage />
+      ) : route.name === "peer-session" ? (
+        <PeerSessionPage id={route.id} />
       ) : route.name === "onboard" ? (
         <OnboardPage code={route.code} />
       ) : route.name === "settings" ? (
