@@ -82,7 +82,7 @@ eval "$(clawpatrol env)"
 Set `CLAWPATROL_NO_ENV=1` to disable pushdown for a single
 invocation.
 
-Generic credential types (`bearer_token`, `header_token`, `mtls`)
+Generic credential types (`bearer_token`, `header_token`, `header_tokens`, `mtls`)
 have no built-in pushdown — their SDKs don't have a published env
 var convention. For those, either dial directly through the
 gateway's network path (the credential still injects at MITM time)
