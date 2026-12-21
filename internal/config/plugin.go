@@ -35,13 +35,14 @@ const (
 	KindProfile    Kind = "profile"
 	KindTunnel     Kind = "tunnel"
 	KindEnrollment Kind = "enrollment"
+	KindBroker     Kind = "broker"
 )
 
 // LabelCount returns how many labels a block of this kind carries
 // (excluding the kind keyword itself).
 func (k Kind) LabelCount() int {
 	switch k {
-	case KindEndpoint, KindCredential, KindApprover, KindTunnel, KindEnrollment:
+	case KindEndpoint, KindCredential, KindApprover, KindTunnel, KindEnrollment, KindBroker:
 		return 2 // first = type, second = name
 	case KindRule, KindProfile:
 		return 1 // name
