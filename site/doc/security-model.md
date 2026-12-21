@@ -245,7 +245,9 @@ mostly in `clawpatrol.db`. That file holds, in plaintext: the MITM CA
 private key, the WireGuard server key, OAuth access and refresh
 tokens, and every credential value pasted into the dashboard. The
 dashboard root password and per-device API tokens are stored as
-hashes. There is no application-level encryption; file permissions
+hashes. With `ca_cert_file` and `ca_key_file` set, the CA private key
+lives in that file instead, and its permissions are the operator's to
+set. There is no application-level encryption; file permissions
 are the defense. The gateway creates `state_dir` mode `0700` and
 warns at startup when it finds it looser.
 
