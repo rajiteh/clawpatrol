@@ -671,6 +671,27 @@ type IntegrationRow struct {
 	// connected on the token it still holds. Never carries a provider
 	// response body or token material.
 	RefreshError string `json:"refresh_error,omitempty"`
+	// Source is set when the credential reads its value from outside the
+	// gateway (a `secret` block). The dashboard then shows the value as
+	// read-only.
+	Source *CredentialSourceUI `json:"source,omitempty"`
+}
+
+// CredentialSourceUI describes where a credential with a `secret` block
+// reads its value. It never carries secret bytes.
+type CredentialSourceUI struct {
+	// Kind is the source, "kubernetes".
+	Kind string `json:"kind"`
+	// Secret is "<namespace>/<name>".
+	Secret string `json:"secret"`
+	// Pending is true before the first result for the Secret.
+	Pending bool `json:"pending,omitempty"`
+	// Missing is true when the Secret does not exist.
+	Missing bool `json:"missing,omitempty"`
+	// FetchedAt is the Unix-seconds time of the last successful read.
+	FetchedAt int64 `json:"fetched_at,omitempty"`
+	// Error is the last read error, if the last read failed.
+	Error string `json:"error,omitempty"`
 }
 
 // TailscaleAuthStatusUI is the dashboard-facing slice of a
@@ -757,9 +778,25 @@ func (w *webMux) statusList(r *http.Request) []IntegrationRow {
 				row.DisplayName, row.AvatarURL = w.g.oauth.Profile(name)
 			}
 		}
+		k8sStatus, fromK8s := w.g.k8sSecrets.Status(name)
 		if sp, ok := ent.Body.(config.SecretSlotsProvider); ok {
 			row.Slots = sp.SecretSlots()
-			present, _ := credentialSlotPresence(w.g.db, name)
+			var present map[string]bool
+			if fromK8s {
+				present = k8sStatus.Present
+				row.Source = &CredentialSourceUI{
+					Kind:    config.SecretSourceKubernetes,
+					Secret:  k8sStatus.Secret,
+					Pending: !k8sStatus.Fetched,
+					Missing: k8sStatus.NotFound,
+					Error:   k8sStatus.Error,
+				}
+				if !k8sStatus.FetchedAt.IsZero() {
+					row.Source.FetchedAt = k8sStatus.FetchedAt.Unix()
+				}
+			} else {
+				present, _ = credentialSlotPresence(w.g.db, name)
+			}
 			if len(present) > 0 {
 				row.Connected = true
 			}
@@ -803,6 +840,12 @@ func (w *webMux) statusList(r *http.Request) []IntegrationRow {
 		row.Profiles, row.Endpoints = credentialBindings(policy, name)
 		row.Config = credentialConfig(ent, name)
 		row.UpdatedAt = credentialUpdatedAt(w.g.db, name)
+		if fromK8s {
+			row.UpdatedAt = 0
+			if !k8sStatus.ChangedAt.IsZero() {
+				row.UpdatedAt = k8sStatus.ChangedAt.Unix()
+			}
+		}
 		out = append(out, row)
 	}
 	return out
