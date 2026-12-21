@@ -224,6 +224,15 @@ func emitGatewayBlock(body *hclwrite.Body, s *GatewaySettings) {
 	if s.Tailscale != nil {
 		emitTailscaleBlock(gw, s.Tailscale)
 	}
+	if s.Secrets != nil {
+		sb := gw.AppendNewBlock("secrets", nil).Body()
+		if k := s.Secrets.Kubernetes; k != nil {
+			kb := sb.AppendNewBlock("kubernetes", nil).Body()
+			if k.RefreshInterval != "" {
+				kb.SetAttributeValue("refresh_interval", cty.StringVal(k.RefreshInterval))
+			}
+		}
+	}
 }
 
 func emitWireGuardBlock(parent *hclwrite.Body, w *WireGuardBlock) {
@@ -477,6 +486,9 @@ func emitFrameworkAttrs(b *hclwrite.Body, ent *Entity) {
 				SetIdent(b, spec.Name, ri.Ref(spec.Kind, ref))
 			}
 		}
+	}
+	if ent.Framework.Secret != nil {
+		emitSecretRef(b, ent.Framework.Secret)
 	}
 }
 
