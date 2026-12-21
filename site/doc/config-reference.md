@@ -257,9 +257,9 @@ credential "mtls_credential" "corp-mtls" {
 }
 ```
 
-### `secret "broker" { ... }` (`github_oauth`, `bearer_token`, `header_token`)
+### `secret "broker" { ... }` (`github_oauth`, `bearer_token`, `header_token`, `basic_auth`, `header_tokens`)
 
-Gets the credential's slot values from a `broker` block for each request, for the enrolled workload that sent the request. The broker returns `value` for the unnamed slot and `extras` keys for named slots. If the broker refuses or fails, the request fails with `403` or `502` and the placeholder is never forwarded. Valid only on HTTPS endpoints. When a profile binds more than one brokered credential to an endpoint, each needs its own `placeholder`, and a request gets the credential whose placeholder it sends. Credentials that read the same `name` through the same `via` must declare the same slots.
+Gets the credential's slot values from a `broker` block for each request, for the enrolled workload that sent the request. The broker returns `value` for the unnamed slot and `extras` keys for named slots. If the broker refuses or fails, the request fails with `403` or `502` and the placeholder is never forwarded. Valid only on HTTPS endpoints. When a profile binds more than one brokered credential to an endpoint, each needs its own `placeholder`, and a request gets the credential whose placeholder it sends. Credentials that read the same `name` through the same `via` must declare the same slots. `basic_auth` uses `value` as the password with the configured `username`. `header_tokens` reads one `extras` key for each slot, so one grant fills all of its headers.
 
 | Attribute | Type | Required | Description |
 |-----------|------|----------|-------------|
