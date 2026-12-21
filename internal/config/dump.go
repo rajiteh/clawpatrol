@@ -46,6 +46,8 @@ func dumpSettings(s *GatewaySettings) map[string]any {
 	}
 	setStr("public_url", s.PublicURL)
 	setStr("state_dir", s.StateDir)
+	setStr("ca_cert_file", s.CACertFile)
+	setStr("ca_key_file", s.CAKeyFile)
 	setStr("dashboard_session_ttl", s.DashboardSessionTTL)
 	setStr("resolver", s.Resolver)
 	setStr("log_path", s.LogPath)
