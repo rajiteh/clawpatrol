@@ -261,7 +261,7 @@ func (w *webMux) apiEnrollmentDelete(rw http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	if err := w.g.cleanupEnrolledPeerLocked(context.Background(), peerIP); err != nil {
+	if err := w.g.cleanupEnrolledPeerLocked(withPeerEndReason(context.Background(), peerEndDeregistered), peerIP); err != nil {
 		failEnrollment(rw, r, err)
 		return
 	}
@@ -501,7 +501,7 @@ func (g *Gateway) registerEnrolledPeer(ctx context.Context, cfg *config.Gateway,
 		case p.ReplacementKey == identity.ReplacementKey:
 			// Same logical workload, new instance (pod recreated under the
 			// same name with a new UID): retire the old instance.
-			if err := g.cleanupEnrolledPeerLocked(ctx, p.PeerIP); err != nil {
+			if err := g.cleanupEnrolledPeerLocked(withPeerEndReason(ctx, peerEndReplaced), p.PeerIP); err != nil {
 				return enrollmentRegisterResponse{}, err
 			}
 		}
@@ -532,6 +532,8 @@ func (g *Gateway) registerEnrolledPeer(ctx context.Context, cfg *config.Gateway,
 	committed := false
 	defer func() {
 		if !committed {
+			// A reused IP's old session ends with the revoke below.
+			g.endPeerSession(peerIP, peerEndRemoved, time.Now())
 			if err := globalWG.RevokePeerByIP(peerIP); err != nil {
 				log.Printf("enrollment: rollback wireguard peer %s: %v", peerIP, err)
 			}
@@ -589,6 +591,12 @@ func (g *Gateway) registerEnrolledPeer(ctx context.Context, cfg *config.Gateway,
 	}
 	committed = true
 	g.noteEnrolledLiveLocked(pubHex)
+	g.startPeerSession(enrolledPeer{
+		PeerIP: peerIP, PubKeyHex: pubHex, SubjectKey: identity.SubjectKey,
+		ReplacementKey: identity.ReplacementKey, DisplayName: identity.DisplayName,
+		Owner: identity.Owner, Profile: identity.Profile,
+		AuthorizerType: authorizer.Type(), AuthorizerName: authorizer.Name(), MetadataJSON: metaJSON,
+	}, time.Now())
 
 	log.Printf("enrollment: registered peer ip=%s name=%q subject=%s authorizer=%s reused_ip=%t",
 		peerIP, identity.DisplayName, identity.SubjectKey, authorizer.Name(), reuseIP != "")
@@ -695,7 +703,7 @@ func markEnrolledPeer(db *sql.DB, p enrolledPeer) error {
 // cleanupEnrolledPeerLocked revokes the WireGuard peer (which also deletes
 // its wg_peers row, clearing the enrollment), its API tokens, and its
 // device/agent registry entries. Caller holds enrollmentMu.
-func (g *Gateway) cleanupEnrolledPeerLocked(_ context.Context, peerIP string) error {
+func (g *Gateway) cleanupEnrolledPeerLocked(ctx context.Context, peerIP string) error {
 	if peerIP == "" {
 		return nil
 	}
@@ -722,6 +730,7 @@ func (g *Gateway) cleanupEnrolledPeerLocked(_ context.Context, peerIP string) er
 	if p.PubKeyHex != "" && g.enrollLive != nil {
 		delete(g.enrollLive, p.PubKeyHex)
 	}
+	g.endPeerSession(peerIP, peerEndReasonFrom(ctx), time.Now())
 	return nil
 }
 
@@ -857,7 +866,7 @@ func (g *Gateway) reapStaleEnrolledPeers(_ context.Context) {
 		}
 	}
 	for _, ip := range stale {
-		if err := g.cleanupEnrolledPeerLocked(context.Background(), ip); err != nil {
+		if err := g.cleanupEnrolledPeerLocked(withPeerEndReason(context.Background(), peerEndReaped), ip); err != nil {
 			log.Printf("enrollment: reap cleanup for %s: %v", ip, err)
 		}
 	}
@@ -878,6 +887,9 @@ func (g *Gateway) reconcileEnrolledPeers(_ context.Context) (int, error) {
 		return 0, err
 	}
 	if len(peers) == 0 {
+		g.enrollmentMu.Lock()
+		g.reconcilePeerSessions(nil)
+		g.enrollmentMu.Unlock()
 		return 0, nil
 	}
 	g.enrollmentMu.Lock()
@@ -897,6 +909,7 @@ func (g *Gateway) reconcileEnrolledPeers(_ context.Context) (int, error) {
 		}
 		g.enrollLive[p.PubKeyHex] = enrollmentLiveness{lastProgress: now}
 	}
+	g.reconcilePeerSessions(peers)
 	return len(peers), nil
 }
 
