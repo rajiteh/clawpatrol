@@ -222,7 +222,7 @@ profile "default" {
 		certs:   certs,
 		sink:    sink,
 		hitl:    registry,
-		secrets: newGatewaySecretStore(db, nil, nil),
+		secrets: newGatewaySecretStore(db, nil, nil, nil),
 		onboard: newOnboardRegistry(),
 	}
 	g.cfg.Store(gw)

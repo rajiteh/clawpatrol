@@ -67,6 +67,7 @@ var blockKinds = map[string]Kind{
 	"profile":    KindProfile,
 	"tunnel":     KindTunnel,
 	"enrollment": KindEnrollment,
+	"broker":     KindBroker,
 }
 
 // buildSymbols is pass 1. It walks the parsed file's policy blocks,

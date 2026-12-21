@@ -1,0 +1,5 @@
+{
+  "schema_version": 1,
+  "error": "denied",
+  "message": "profile sandboxes may not use secret github-delegated"
+}
