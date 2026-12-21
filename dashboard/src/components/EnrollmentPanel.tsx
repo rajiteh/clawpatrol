@@ -59,6 +59,14 @@ export function EnrollmentPanel({ peer }: { peer: EnrolledPeer }) {
         </Field>
         <Field label="Subject" className="border-b border-canvas-muted sm:border-r">
           <span className="font-mono text-xs break-all">{peer.subject_key || "—"}</span>
+          {peer.subject_key && (
+            <a
+              href={`#/peer/${encodeURIComponent(peer.subject_key)}`}
+              className="ml-2 text-xs text-text-muted underline underline-offset-2 hover:text-text"
+            >
+              History
+            </a>
+          )}
         </Field>
         <Field label="Enrolled" className="border-b border-canvas-muted">
           <div className="tabular-nums">{ago(peer.created_at)}</div>
