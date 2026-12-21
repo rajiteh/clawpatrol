@@ -1,0 +1,1 @@
+error: error_broker_profile_two.hcl:28:1: Profile "sandboxes" binds brokered credential "bot-github" to endpoint "github" without a placeholder — Profile "sandboxes" binds brokered credentials "owner-github", "bot-github" to endpoint "github". When a profile binds more than one brokered credential to an endpoint, each needs its own placeholder.
