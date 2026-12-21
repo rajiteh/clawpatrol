@@ -1,0 +1,1 @@
+error: error_broker_duplicate.hcl:18:1: Duplicate broker name "delegated" — broker "delegated" is already declared at testdata/error_broker_duplicate.hcl:14,1-36. Names must be unique within a kind.
