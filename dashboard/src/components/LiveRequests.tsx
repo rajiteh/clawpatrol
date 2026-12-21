@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { type EventRecord, type FacetSchema } from "../lib/api";
 import { formatFacetValue, useFacets } from "../lib/facets";
 import { fmtTime, statusColorClass } from "../lib/format";
+import { peerLabel } from "../lib/peer";
 
 type RowState = EventRecord & {
   frames?: { direction: string; frame: string; ts: string }[];
@@ -266,6 +267,16 @@ function Row({ ev, schema }: { ev: RowState; schema: FacetSchema | undefined }) 
           {sep && <span> </span>}
           <span>{body}</span>
         </span>
+        {ev.peer && (
+          <span
+            className="font-mono text-2xs text-text-subtle shrink-0 max-w-40 truncate"
+            title={[ev.peer.display_name, ev.peer.subject_key, ev.peer.owner]
+              .filter(Boolean)
+              .join("\n")}
+          >
+            {peerLabel(ev.peer)}
+          </span>
+        )}
         <span className="text-2xs tabular-nums text-text-subtle shrink-0">
           {inFlight ? "…" : ev.ms + "ms"}
         </span>

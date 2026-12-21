@@ -7,12 +7,14 @@ import {
   type Agent,
   type EventRecord,
   type FacetSchema,
+  type PeerIdentity,
   type RulePreview,
 } from "../lib/api";
 import { splitBodyCapture, type BodyCaptureState } from "../lib/bodyCapture";
 import { copyText, headersToJSON } from "../lib/clipboard";
 import { formatFacetValue, useFacets } from "../lib/facets";
 import { fmtDateTime, statusColorClass } from "../lib/format";
+import { peerLabel } from "../lib/peer";
 import { Button } from "./Button";
 import { CopyButton } from "./CopyButton";
 import { ApprovalStatusIcon, LockGlyph, rowDescriptors } from "./LiveRequests";
@@ -154,6 +156,14 @@ export function RequestDetailPage({ id, agents }: { id: string; agents: Agent[] 
           </div>
         )}
       </div>
+
+      {ev.peer && (
+        <div className="bg-canvas border-1.5 border-navy mb-4">
+          <Section title="Peer enrollment">
+            <PeerIdentityTable peer={ev.peer} />
+          </Section>
+        </div>
+      )}
 
       {/* sections */}
       {isSQL ? (
@@ -646,6 +656,42 @@ function Facets({ rows }: { rows: FacetRow[] }) {
           ))}
         </tbody>
       </table>
+    </div>
+  );
+}
+
+function PeerIdentityTable({ peer }: { peer: PeerIdentity }) {
+  const rows: Array<[string, string | undefined]> = [
+    ["Name", peerLabel(peer)],
+    ["Subject", peer.subject_key],
+    ["Owner", peer.owner],
+    ["Profile", peer.profile],
+    [
+      "Authorizer",
+      [peer.authorizer_type, peer.authorizer_name].filter(Boolean).join(" / ") || undefined,
+    ],
+    ...Object.entries(peer.metadata ?? {}).map(([k, v]): [string, string] => [k, v]),
+  ];
+  return (
+    <div className="px-4 py-2">
+      <table className="w-full text-xs font-mono">
+        <tbody>
+          {rows
+            .filter(([, v]) => v)
+            .map(([k, v]) => (
+              <tr key={k} className="align-top border-t border-canvas-muted first:border-t-0">
+                <td className="py-1 pr-4 font-semibold text-text whitespace-nowrap">{k}</td>
+                <td className="py-1 text-text-muted break-all">{v}</td>
+              </tr>
+            ))}
+        </tbody>
+      </table>
+      <a
+        href={`#/peer-session/${encodeURIComponent(peer.session_id)}`}
+        className="inline-block mt-2 text-xs text-text-muted underline underline-offset-2 hover:text-text"
+      >
+        View enrollment session
+      </a>
     </div>
   );
 }
