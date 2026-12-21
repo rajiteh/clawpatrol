@@ -404,10 +404,29 @@ func (g *Gateway) tsnetUDPDisposition(dst netip.AddrPort, src netip.Addr) udpDis
 		log.Printf("relay udp %s: %v", dst, err)
 		return udpDrop
 	}
+	profileOf := func() string { return g.tsnetUDPProfile(src) }
+	if v := g.netFlowDecisionWith(profileOf, config.NetProtoUDP, dst.Addr(), dst.Port(), ""); !v.allow {
+		g.emitUDPNetDeny(src.String(), netip.AddrPortFrom(dst.Addr().Unmap(), dst.Port()), v)
+		return udpDrop
+	}
 	if g.tsnetUDPPeerOnboarded(src) {
 		return udpRelay
 	}
 	return udpPassthrough
+}
+
+// tsnetUDPProfile is profileFor from the registry alone. It never runs
+// a tsnet WhoIs, because it is called from the netstack UDP flow hook.
+func (g *Gateway) tsnetUDPProfile(addr netip.Addr) string {
+	ip := canonicalPeerIP(addr.String())
+	if g.onboard != nil {
+		for _, cand := range []string{ip, g.onboard.AgentIPFor(ip)} {
+			if p := g.onboard.ProfileForIP(cand); p != "" {
+				return g.declaredProfile(cand, p)
+			}
+		}
+	}
+	return g.unknownPeerProfile(ip)
 }
 
 // tsnetUDPPeerOnboarded reports whether an exit-node UDP flow's source
