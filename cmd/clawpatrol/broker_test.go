@@ -92,7 +92,14 @@ type brokerHarness struct {
 
 func newBrokerHarness(t *testing.T, fn func(broker.Request) (broker.Grant, error)) *brokerHarness {
 	t.Helper()
-	gw, diags := config.LoadBytes([]byte(brokerTestHCL), "broker-test.hcl")
+	return newBrokerHarnessHCL(t, brokerTestHCL, fn)
+}
+
+// newBrokerHarnessHCL is newBrokerHarness with another policy. The
+// policy must declare endpoint https.api and profile "default".
+func newBrokerHarnessHCL(t *testing.T, hcl string, fn func(broker.Request) (broker.Grant, error)) *brokerHarness {
+	t.Helper()
+	gw, diags := config.LoadBytes([]byte(hcl), "broker-test.hcl")
 	if diags.HasErrors() {
 		t.Fatalf("load: %v", diags)
 	}
@@ -163,6 +170,14 @@ func brokerTestIdentity() peerIdentity {
 // status, body and the terminal event.
 func (h *brokerHarness) do(t *testing.T) (int, string, Event) {
 	t.Helper()
+	return h.doWith(t, func(r *http.Request) {
+		r.Header.Set("Authorization", "Bearer ghp_clawpatrol_placeholder_do_not_use")
+	})
+}
+
+// doWith is do with the request headers that setHeaders sets.
+func (h *brokerHarness) doWith(t *testing.T, setHeaders func(*http.Request)) (int, string, Event) {
+	t.Helper()
 	serverConn, clientConn := net.Pipe()
 	conn := addrConn{Conn: serverConn, remote: &net.TCPAddr{IP: net.ParseIP(brokerTestPeerIP), Port: 40000}}
 	done := make(chan struct{})
@@ -181,7 +196,7 @@ func (h *brokerHarness) do(t *testing.T) (int, string, Event) {
 		t.Fatalf("handshake: %v", err)
 	}
 	req, _ := http.NewRequest(http.MethodPost, "https://api.example.test/v1/x", strings.NewReader(`{"q":1}`))
-	req.Header.Set("Authorization", "Bearer ghp_clawpatrol_placeholder_do_not_use")
+	setHeaders(req)
 	req.Header.Set("Content-Type", "application/json")
 	if err := req.Write(ctls); err != nil {
 		t.Fatalf("write: %v", err)

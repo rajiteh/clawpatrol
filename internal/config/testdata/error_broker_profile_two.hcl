@@ -16,7 +16,8 @@ broker "webhook_broker" "delegated" {
 }
 
 credential "github_oauth" "owner-github" {
-  endpoint = https.github
+  endpoint    = https.github
+  placeholder = "ghp_owner_placeholder"
 
   secret "broker" {
     via  = webhook_broker.delegated

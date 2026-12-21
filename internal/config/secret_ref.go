@@ -355,8 +355,12 @@ func brokeredTypeList() string {
 	return slotList(names)
 }
 
-// validateProfileBrokeredCredentials rejects a profile that binds more
-// than one brokered credential to one endpoint.
+// validateProfileBrokeredCredentials checks the brokered credentials
+// that a profile binds to one endpoint. When there is more than one,
+// each must have its own placeholder (on the credential block or the
+// profile entry), so that a request selects one only when it sends that
+// placeholder. A brokered credential without a placeholder would be the
+// fallback and get a grant for requests that did not ask for it.
 func validateProfileBrokeredCredentials(p *Policy) hcl.Diagnostics {
 	var diags hcl.Diagnostics
 	names := make([]string, 0, len(p.Profiles))
@@ -366,32 +370,67 @@ func validateProfileBrokeredCredentials(p *Policy) hcl.Diagnostics {
 	sort.Strings(names)
 	for _, pn := range names {
 		pr := p.Profiles[pn]
-		byEndpoint := map[string]string{}
+		byEndpoint := map[string][]string{}
+		var endpoints []string
 		for _, cn := range pr.Credentials {
 			ent := p.Credentials[cn]
 			if ent == nil || !ent.Framework.Secret.IsBroker() {
 				continue
 			}
-			rng := ent.Symbol.Block.DefRange
 			eps := ent.Framework.RefList("endpoints")
 			if one := ent.Framework.Ref("endpoint"); one != "" {
 				eps = append([]string{one}, eps...)
 			}
 			for _, ep := range eps {
-				if prev, ok := byEndpoint[ep]; ok && prev != cn {
-					diags = append(diags, &hcl.Diagnostic{
-						Severity: hcl.DiagError,
-						Summary:  fmt.Sprintf("Profile %q binds two brokered credentials to endpoint %q", pn, ep),
-						Detail:   fmt.Sprintf("Credentials %q and %q both use a broker source on endpoint %q. A profile can bind at most one brokered credential for each endpoint.", prev, cn, ep),
-						Subject:  &rng,
-					})
+				if slices.Contains(byEndpoint[ep], cn) {
 					continue
 				}
-				byEndpoint[ep] = cn
+				if byEndpoint[ep] == nil {
+					endpoints = append(endpoints, ep)
+				}
+				byEndpoint[ep] = append(byEndpoint[ep], cn)
+			}
+		}
+		for _, ep := range endpoints {
+			creds := byEndpoint[ep]
+			if len(creds) < 2 {
+				continue
+			}
+			byPlaceholder := map[string]string{}
+			for _, cn := range creds {
+				ent := p.Credentials[cn]
+				rng := ent.Symbol.Block.DefRange
+				ph := mergeDisambig(blockDisambiguators(ent), pr.Disambiguators[cn])["placeholder"]
+				switch prev, dup := byPlaceholder[ph]; {
+				case ph == "":
+					diags = append(diags, &hcl.Diagnostic{
+						Severity: hcl.DiagError,
+						Summary:  fmt.Sprintf("Profile %q binds brokered credential %q to endpoint %q without a placeholder", pn, cn, ep),
+						Detail:   fmt.Sprintf("Profile %q binds brokered credentials %s to endpoint %q. When a profile binds more than one brokered credential to an endpoint, each needs its own placeholder.", pn, quoteNames(creds), ep),
+						Subject:  &rng,
+					})
+				case dup:
+					diags = append(diags, &hcl.Diagnostic{
+						Severity: hcl.DiagError,
+						Summary:  fmt.Sprintf("Profile %q binds brokered credentials %q and %q to endpoint %q with the same placeholder", pn, prev, cn, ep),
+						Detail:   fmt.Sprintf("When a profile binds more than one brokered credential to an endpoint, each needs its own placeholder. %q and %q both use %q.", prev, cn, ph),
+						Subject:  &rng,
+					})
+				default:
+					byPlaceholder[ph] = cn
+				}
 			}
 		}
 	}
 	return diags
+}
+
+func quoteNames(names []string) string {
+	q := make([]string, len(names))
+	for i, n := range names {
+		q[i] = fmt.Sprintf("%q", n)
+	}
+	return strings.Join(q, ", ")
 }
 
 // validateBrokeredSecretSlots requires the credentials that read one
