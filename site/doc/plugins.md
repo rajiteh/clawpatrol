@@ -618,7 +618,9 @@ pluginsdk.CredentialDef{
 for multi-credential dispatch. For HTTP credentials the conventional
 field is `placeholder`: the agent sends a placeholder-looking token,
 and the built-in HTTPS endpoint selects the matching credential
-before calling `InjectHTTP`. `InjectHTTP` is header-only by design —
+before calling `InjectHTTP`. A credential with a placeholder injects
+only for requests that carry it, also when it is the only credential
+at the endpoint. `InjectHTTP` is header-only by design —
 the request body never flows through the plugin — so it stays cheap
 for the common case. Use `HeaderSet` for auth headers such as
 `Authorization`; `HeaderAdd` appends and may leave the agent's
