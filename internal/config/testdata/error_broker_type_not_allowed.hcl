@@ -15,9 +15,9 @@ broker "webhook_broker" "delegated" {
   url = "https://broker.example.test/v1/grant"
 }
 
-credential "basic_auth" "gh" {
-  endpoint = https.github
-  username = "x-access-token"
+credential "cookie_token" "gh" {
+  endpoint    = https.github
+  cookie_name = "session"
 
   secret "broker" {
     via  = webhook_broker.delegated
