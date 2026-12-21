@@ -93,6 +93,9 @@ func devSinkReloadRecent(s *Sink) {
 const devSeedKnownEndpointGithubAPI = "github-api"
 
 func devSeed(g *Gateway, count int) error {
+	if g.cfg.Load().OIDC() != nil {
+		return fmt.Errorf("dev-seed refuses to run: dashboard OIDC is configured; this looks like a real install")
+	}
 	if _, rootSet, err := lookupDashboardUser(g.db, dashboardRootUsername); err != nil {
 		return fmt.Errorf("lookup root: %w", err)
 	} else if rootSet {
@@ -128,6 +131,10 @@ func devSeed(g *Gateway, count int) error {
 // liveHITLCap by discarding the oldest synthetic entry. Returns when
 // ctx is cancelled.
 func devSeedLive(ctx context.Context, g *Gateway) {
+	if g.cfg.Load().OIDC() != nil {
+		log.Printf("dev-seed: live mode skipped (dashboard OIDC is configured; looks like a real install)")
+		return
+	}
 	if _, rootSet, err := lookupDashboardUser(g.db, dashboardRootUsername); err != nil {
 		log.Printf("dev-seed: live mode skipped (lookup root: %v)", err)
 		return
