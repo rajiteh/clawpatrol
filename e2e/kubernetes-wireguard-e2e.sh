@@ -18,6 +18,7 @@ DOCKERFILE="${ROOT}/Dockerfile"
 VARIANTS="${ROOT}/e2e/kubernetes-wireguard-e2e-variants.yaml"
 ADMISSION_POLICY="${ROOT}/examples/kubernetes/agent-bridge-mutatingadmissionpolicy.yaml"
 SECRETS_DIR="${OVERLAY}/secrets"
+BROKER_DIR="${OVERLAY}/broker"
 
 CLUSTER_NAME="${CLAWPATROL_E2E_CLUSTER:-kind}"
 KUBE_CONTEXT="${CLAWPATROL_E2E_CONTEXT:-kind-${CLUSTER_NAME}}"
@@ -31,6 +32,7 @@ CHECK_VARIANTS="${CLAWPATROL_E2E_CHECK_VARIANTS:-1}"
 CHECK_ADMISSION="${CLAWPATROL_E2E_CHECK_ADMISSION:-1}"
 CHECK_LOCKDOWN="${CLAWPATROL_E2E_CHECK_LOCKDOWN:-1}"
 CHECK_SECRETS="${CLAWPATROL_E2E_CHECK_SECRETS:-1}"
+CHECK_BROKER="${CLAWPATROL_E2E_CHECK_BROKER:-1}"
 GOARCH_OVERRIDE="${CLAWPATROL_E2E_GOARCH:-}"
 
 # These are fixed by the overlay (images: transformer, namespaces, RBAC
@@ -85,6 +87,9 @@ Environment knobs:
   CLAWPATROL_E2E_CHECK_SECRETS   set 0 to skip the Kubernetes Secret credential
                                  checks (missing Role keeps /readyz at 503,
                                  injection, refresh, deleted Secret)
+  CLAWPATROL_E2E_CHECK_BROKER    set 0 to skip the brokered credential checks
+                                 (fake broker: each grant result, a missing
+                                 slot, the grant request fields)
   CLAWPATROL_E2E_GOARCH          override node arch for the Linux build
 
 Image tag, namespaces, peer TTL, and RBAC names live in the overlay
@@ -779,6 +784,121 @@ if [[ "${CHECK_SECRETS}" == "1" ]]; then
     fail "the gateway did not log the request-time not configured line"
   gateway_ready || fail "the gateway is not ready after the Secret was deleted"
   log "Kubernetes Secret credentials: 403 blocks readiness, injection, refresh, and deletion work"
+
+  # The gateway restarted; refresh the peer for the deregistration check.
+  wait_until "enrolled peer row is present after the gateway restart" 60 enrolled_present ||
+    fail "no enrolled peer row after the gateway restart"
+  PEER_IP="$(sqlite_query "SELECT ip FROM wg_peers WHERE enrolled = 1 AND display_name = '${AGENTS_NS}/${E2E_POD}' LIMIT 1;")"
+fi
+
+if [[ "${CHECK_BROKER}" == "1" ]]; then
+  # A bearer_token credential gets its value from a fake broker
+  # (broker/broker.hcl, broker/fake-broker.yaml) and stamps it on requests to
+  # the cluster API server. The fake broker returns the result that the script
+  # selects, and the API server names the ServiceAccount of the token it gets.
+  BROKER_IMAGE="clawpatrol-e2e-fake-broker:dev"
+  BROKER_POD="clawpatrol-e2e-fake-broker"
+  BROKER_URL="http://clawpatrol-e2e-fake-broker.${GATEWAY_NS}.svc:8080"
+  BROKER_CRED="e2e-brokered"
+  gateway_log() { "${KUBECTL[@]}" -n "${GATEWAY_NS}" logs "${GATEWAY_POD}" -c gateway 2>/dev/null; }
+  gateway_log_has() { grep -Fq "$1" <<<"$(gateway_log)"; }
+
+  if [[ "${SKIP_BUILD}" != "1" ]]; then
+    log "building the fake broker image ${BROKER_IMAGE}"
+    mkdir -p "${WORKDIR}/fakebroker"
+    CGO_ENABLED=0 GOOS=linux GOARCH="${GOARCH}" go build -o "${WORKDIR}/fakebroker/fakebroker" ./e2e/fakebroker
+    printf 'FROM %s\nCOPY fakebroker /usr/local/bin/fakebroker\nENTRYPOINT ["/usr/local/bin/fakebroker"]\n' "${IMAGE}" \
+      > "${WORKDIR}/fakebroker/Dockerfile"
+    DOCKER_BUILDKIT=0 docker build --platform "linux/${GOARCH}" -t "${BROKER_IMAGE}" "${WORKDIR}/fakebroker"
+    kind load docker-image "${BROKER_IMAGE}" --name "${CLUSTER_NAME}"
+  fi
+  "${KUBECTL[@]}" apply -f "${BROKER_DIR}/fake-broker.yaml" >/dev/null
+  "${KUBECTL[@]}" -n "${GATEWAY_NS}" wait --for=condition=Ready "pod/${BROKER_POD}" --timeout="${TIMEOUT}" >/dev/null
+
+  broker_mode() {
+    gateway_exec curl -sS --max-time 5 -X POST --data "{\"mode\":\"$1\",\"value\":\"${2:-}\"}" "${BROKER_URL}/mode" >/dev/null
+  }
+  broker_last() { gateway_exec curl -sS --max-time 5 "${BROKER_URL}/last"; }
+  # Prints the response body and, on the last line, the status code that the
+  # agent gets for a request to the API server.
+  broker_call() {
+    agent_exec sh -lc '. /clawpatrol/env; curl -sS --max-time 10 -w "\n%{http_code}" -X POST -H "Content-Type: application/json" \
+      --data "{\"apiVersion\":\"authentication.k8s.io/v1\",\"kind\":\"SelfSubjectReview\"}" \
+      https://kubernetes.default.svc.cluster.local/apis/authentication.k8s.io/v1/selfsubjectreviews' 2>/dev/null
+  }
+  broker_user_is() {
+    grep -Eq "\"username\": *\"system:serviceaccount:${AGENTS_NS}:$1\"" <<<"$(broker_call)"
+  }
+  # broker_refused CODE TEXT: the gateway answers CODE with TEXT in the body.
+  broker_refused() {
+    local out
+    out="$(broker_call)"
+    [[ "${out##*$'\n'}" == "$1" && "${out}" == *"$2"* ]]
+  }
+
+  log "checking brokered credentials: the gateway loads broker/broker.hcl and trusts the cluster CA"
+  "${KUBECTL[@]}" -n "${GATEWAY_NS}" create configmap clawpatrol-config \
+    --from-file=gateway.hcl="${OVERLAY}/gateway.hcl" \
+    --from-file=broker.hcl="${BROKER_DIR}/broker.hcl" \
+    --dry-run=client -o yaml | "${KUBECTL[@]}" replace -f - >/dev/null
+  # The https endpoint uses the system roots; point them at the cluster CA,
+  # which the overlay projects into the config directory as ca.crt.
+  "${KUBECTL[@]}" -n "${GATEWAY_NS}" set env statefulset/clawpatrol-gateway -c gateway \
+    SSL_CERT_FILE=/etc/clawpatrol/ca.crt >/dev/null
+  "${KUBECTL[@]}" -n "${GATEWAY_NS}" rollout restart statefulset/clawpatrol-gateway >/dev/null
+  "${KUBECTL[@]}" -n "${GATEWAY_NS}" rollout status statefulset/clawpatrol-gateway --timeout="${TIMEOUT}" >/dev/null
+  "${KUBECTL[@]}" -n "${GATEWAY_NS}" wait --for=condition=Ready "pod/${GATEWAY_POD}" --timeout="${TIMEOUT}" >/dev/null
+  wait_until "tunnel works after the gateway restart" 180 \
+    agent_exec sh -lc "test \"\$(curl -sS --max-time 10 'http://${HTTP_CLUSTER_IP}:8081/')\" = 'ok'" ||
+    fail "the tunnel did not recover after the gateway restart"
+
+  TOKEN_A="$("${KUBECTL[@]}" -n "${AGENTS_NS}" create token secret-probe-a --duration=1h)"
+  TOKEN_B="$("${KUBECTL[@]}" -n "${AGENTS_NS}" create token secret-probe-b --duration=1h)"
+  AGENT_UID="$("${KUBECTL[@]}" -n "${AGENTS_NS}" get pod "${E2E_POD}" -o jsonpath='{.metadata.uid}')"
+
+  broker_mode ok "${TOKEN_A}"
+  wait_until "gateway injects the brokered secret-probe-a token" 60 broker_user_is secret-probe-a ||
+    fail "the API server did not see the brokered token; agent got: $(broker_call | tail -3)"
+  last="$(broker_last)"
+  for want in "\"schema_version\":1" "\"broker\":\"e2e\"" "\"name\":\"e2e-apiserver\"" \
+    "\"type\":\"kubernetes_token_review\",\"name\":\"agents\"" \
+    "\"subject_key\":\"kubernetes:${AGENTS_NS}:${AGENT_UID}\"" \
+    "\"pod_uid\":\"${AGENT_UID}\"" "\"pod_namespace\":\"${AGENTS_NS}\"" "\"pod_name\":\"${E2E_POD}\"" \
+    "\"profile\":\"default\"" "\"credential\":\"${BROKER_CRED}\"" "\"grant-broker\""; do
+    [[ "${last}" == *"${want}"* ]] || fail "grant request has no ${want}: ${last}"
+  done
+  log "grant request names the authorizer, the subject and the agent pod, and the gateway token has audience grant-broker"
+
+  broker_mode ok_extras "${TOKEN_B}"
+  wait_until "gateway injects the value of a grant with extras and unknown fields" 15 broker_user_is secret-probe-b ||
+    fail "the gateway did not inject the value of the ok_extras grant; agent got: $(broker_call | tail -3)"
+
+  broker_mode extras_only
+  wait_until "a grant with no value for the slot fails closed with 502" 15 \
+    broker_refused 502 "credential ${BROKER_CRED} unavailable, retry later" ||
+    fail "a grant without a value did not give 502; agent got: $(broker_call | tail -3)"
+  gateway_log_has "credential ${BROKER_CRED} connector e2e-apiserver: grant has no slot value" ||
+    fail "the gateway did not log the missing slot"
+
+  for refusal in denied not_connected peer_gone; do
+    broker_mode "${refusal}"
+    wait_until "a ${refusal} refusal gives 403" 15 \
+      broker_refused 403 "credential ${BROKER_CRED} refused (${refusal})" ||
+      fail "a ${refusal} refusal did not give 403; agent got: $(broker_call | tail -3)"
+  done
+
+  for mode in unavailable bad_schema; do
+    broker_mode "${mode}" "${TOKEN_A}"
+    wait_until "a broker ${mode} answer gives 502" 15 \
+      broker_refused 502 "credential ${BROKER_CRED} unavailable, retry later" ||
+      fail "a broker ${mode} answer did not give 502; agent got: $(broker_call | tail -3)"
+  done
+
+  broker_mode ok "${TOKEN_A}"
+  wait_until "gateway injects the brokered token again after the broker recovers" 15 broker_user_is secret-probe-a ||
+    fail "the gateway did not recover after the broker answered ok"
+  ! grep -Fq -e "${TOKEN_A}" -e "${TOKEN_B}" <<<"$(gateway_log)" || fail "the gateway log contains a brokered value"
+  log "brokered credentials: each grant result, a missing slot, and the grant request work"
 
   # The gateway restarted; refresh the peer for the deregistration check.
   wait_until "enrolled peer row is present after the gateway restart" 60 enrolled_present ||

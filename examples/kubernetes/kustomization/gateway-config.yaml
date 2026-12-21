@@ -50,6 +50,26 @@ data:
     #   relay_allow_cidrs = ["10.96.0.0/12", "10.244.0.0/16"]
     # }
 
+    # Brokered credentials: the gateway gets the value for each enrolled pod
+    # from a broker. token_file is the projected volume in
+    # gateway-statefulset.yaml. Add the credential to the profile to use it.
+    # broker "webhook_broker" "delegated" {
+    #   url     = "https://grant-broker.example.svc:8443/v1/grant"
+    #   ca_file = "/etc/clawpatrol/broker-ca/ca.crt"
+    # }
+    #
+    # endpoint "https" "github-api" {
+    #   hosts = ["api.github.com"]
+    # }
+    #
+    # credential "github_oauth" "github-delegated" {
+    #   endpoint = https.github-api
+    #   secret "broker" {
+    #     via  = webhook_broker.delegated
+    #     name = "github-delegated"
+    #   }
+    # }
+
     profile "default" {
       credentials = []
     }
