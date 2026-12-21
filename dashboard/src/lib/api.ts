@@ -589,6 +589,46 @@ export async function getAction(id: string): Promise<EventRecord> {
   return r.json();
 }
 
+export type PeerIdentity = {
+  session_id: string;
+  subject_key?: string;
+  display_name?: string;
+  owner?: string;
+  profile?: string;
+  authorizer_type?: string;
+  authorizer_name?: string;
+  metadata?: Record<string, string>;
+};
+
+export type PeerSession = PeerIdentity & {
+  peer_ip: string;
+  public_key?: string;
+  started_at: string;
+  ended_at?: string;
+  end_reason?: "reaped" | "deregistered" | "replaced" | "reregistered" | "removed" | "missing";
+  request_count: number;
+};
+
+export async function getPeerHistory(
+  params: { state?: "open" | "ended"; q?: string; limit?: number } = {},
+): Promise<PeerSession[]> {
+  const p = new URLSearchParams();
+  if (params.state) p.set("state", params.state);
+  if (params.q) p.set("q", params.q);
+  if (params.limit) p.set("limit", String(params.limit));
+  const r = await api(`/api/enrollment/history?${p}`);
+  if (!r.ok) throw new Error(await r.text());
+  return r.json();
+}
+
+export async function getPeerSession(
+  id: string,
+): Promise<{ session: PeerSession; actions: EventRecord[] }> {
+  const r = await api(`/api/enrollment/history/${encodeURIComponent(id)}`);
+  if (!r.ok) throw new Error(await r.text());
+  return r.json();
+}
+
 export type EventRecord = {
   ts: string;
   id?: string;
@@ -627,6 +667,9 @@ export type EventRecord = {
   // credential is the bare name of the credential the gateway resolved
   // for the request before matching; absent when none was resolved.
   credential?: string;
+  // peer is the enrollment identity of the (possibly reaped) peer that
+  // made the request; absent for durable devices.
+  peer?: PeerIdentity;
   // approver/* are populated when action is "approved" or "denied":
   // the approver entity's HCL block name, plugin type
   // (human_approver / llm_approver / dashboard) and the per-approver

@@ -19,7 +19,11 @@ export function Header({
 }) {
   // Single-device pages are part of the Devices section, so the nav
   // button stays lit when drilling into a device.
-  const devicesActive = currentRoute === "devices" || currentRoute === "device";
+  const devicesActive =
+    currentRoute === "devices" ||
+    currentRoute === "device" ||
+    currentRoute === "peers" ||
+    currentRoute === "peer-session";
   return (
     <header className="border-b-1.5 border-b-canvas-muted">
       <div className="mx-auto w-full max-w-7xl px-4 sm:px-6 py-3 flex items-center gap-4">
