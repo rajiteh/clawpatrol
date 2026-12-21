@@ -426,6 +426,8 @@ type Gateway struct {
 	// enrollLive tracks per-peer WireGuard rx_bytes progress for the
 	// enrollment liveness reaper. Guarded by enrollmentMu.
 	enrollLive map[string]enrollmentLiveness
+	// peerAudit maps peer IPs to enrollment sessions for request events.
+	peerAudit peerAuditIndex
 	// peerStats overrides globalWG.PeerStats for the reaper. Tests only.
 	peerStats func() (map[string]wgDevPeerStat, error)
 	// k8sVerifier lets tests inject a fake Kubernetes verifier. In
@@ -3926,6 +3928,7 @@ func runGateway(args []string) {
 		hitl:      newHITLRegistry(sink),
 		onboard:   newOnboardRegistry(),
 	}
+	sink.SetPeerLookup(g.peerForEvent)
 	g.cfg.Store(cfg)
 	// A tunnel plugin opens its transport through the gateway's brokered
 	// dial (HostTunnel.DialUpstream); when the tunnel has no `via` parent
