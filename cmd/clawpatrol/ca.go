@@ -1,6 +1,7 @@
 package main
 
 import (
+	"crypto"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -22,7 +23,7 @@ import (
 
 type CertCache struct {
 	caCert    *x509.Certificate
-	caKey     *ecdsa.PrivateKey
+	caKey     crypto.Signer
 	caCertPEM []byte
 	mu        sync.RWMutex
 	cache     map[string]*tls.Certificate
@@ -56,7 +57,7 @@ func loadOrMintCA(db *sql.DB) (*CertCache, error) {
 
 func parseCertCache(certPEM, keyPEM []byte) (*CertCache, error) {
 	cblock, _ := pem.Decode(certPEM)
-	kblock, _ := pem.Decode(keyPEM)
+	kblock := firstPrivateKeyBlock(keyPEM)
 	if cblock == nil || kblock == nil {
 		return nil, errors.New("bad pem")
 	}
@@ -64,7 +65,7 @@ func parseCertCache(certPEM, keyPEM []byte) (*CertCache, error) {
 	if err != nil {
 		return nil, err
 	}
-	key, err := x509.ParseECPrivateKey(kblock.Bytes)
+	key, err := parseCAPrivateKey(kblock)
 	if err != nil {
 		return nil, err
 	}
@@ -89,11 +90,15 @@ func (c *CertCache) mint(host string) (*tls.Certificate, error) {
 		return nil, err
 	}
 	serial, _ := rand.Int(rand.Reader, big.NewInt(1<<62))
+	notAfter := time.Now().Add(30 * 24 * time.Hour)
+	if notAfter.After(c.caCert.NotAfter) {
+		notAfter = c.caCert.NotAfter
+	}
 	tmpl := &x509.Certificate{
 		SerialNumber: serial,
 		Subject:      pkix.Name{CommonName: host},
 		NotBefore:    time.Now().Add(-1 * time.Hour),
-		NotAfter:     time.Now().Add(30 * 24 * time.Hour),
+		NotAfter:     notAfter,
 		KeyUsage:     x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
 		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 	}
