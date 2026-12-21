@@ -680,9 +680,9 @@ type IntegrationRow struct {
 // CredentialSourceUI describes where a credential with a `secret` block
 // reads its value. It never carries secret bytes.
 type CredentialSourceUI struct {
-	// Kind is the source, "kubernetes".
+	// Kind is the source, "kubernetes" or "broker".
 	Kind string `json:"kind"`
-	// Secret is "<namespace>/<name>".
+	// Secret is "<namespace>/<name>", or the broker secret name.
 	Secret string `json:"secret"`
 	// Pending is true before the first result for the Secret.
 	Pending bool `json:"pending,omitempty"`
@@ -692,6 +692,8 @@ type CredentialSourceUI struct {
 	FetchedAt int64 `json:"fetched_at,omitempty"`
 	// Error is the last read error, if the last read failed.
 	Error string `json:"error,omitempty"`
+	// Broker is the broker status, for kind "broker".
+	Broker *brokerStatusView `json:"broker,omitempty"`
 }
 
 // TailscaleAuthStatusUI is the dashboard-facing slice of a
@@ -845,6 +847,9 @@ func (w *webMux) statusList(r *http.Request) []IntegrationRow {
 			if !k8sStatus.ChangedAt.IsZero() {
 				row.UpdatedAt = k8sStatus.ChangedAt.Unix()
 			}
+		}
+		if bs, ok := w.g.brokers.Status(policy, name); ok {
+			row = brokeredRow(row, ent.Framework.Secret.Name, bs)
 		}
 		out = append(out, row)
 	}

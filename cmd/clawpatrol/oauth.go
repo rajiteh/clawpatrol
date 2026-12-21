@@ -1279,6 +1279,10 @@ func (w *webMux) apiOAuthStart(rw http.ResponseWriter, r *http.Request) {
 		http.Error(rw, "no oauth integration: "+id, 400)
 		return
 	}
+	if bs, ok := w.g.brokers.Status(w.g.policy.Load(), id); ok {
+		http.Error(rw, brokeredStoreError(bs.Ref), http.StatusConflict)
+		return
+	}
 	// User may opt into additional scopes (e.g. SSH/GPG key management
 	// for github_oauth) at connect time. Merge into base scopes so the
 	// declared defaults remain mandatory — narrowing scope at the UI
@@ -1534,6 +1538,11 @@ func (w *webMux) apiOAuthExchange(rw http.ResponseWriter, r *http.Request) {
 	w.mu.Unlock()
 	if !ok {
 		http.Error(rw, "unknown state (expired or stale)", 400)
+		return
+	}
+	// A flow started before a reload made the credential brokered.
+	if bs, ok := w.g.brokers.Status(w.g.policy.Load(), sess.id); ok {
+		http.Error(rw, brokeredStoreError(bs.Ref), http.StatusConflict)
 		return
 	}
 
@@ -2017,6 +2026,11 @@ func (w *webMux) apiOAuthDevicePoll(rw http.ResponseWriter, r *http.Request) {
 	w.mu.Unlock()
 	if sess == nil {
 		http.Error(rw, "unknown state (expired)", 400)
+		return
+	}
+	// A flow started before a reload made the credential brokered.
+	if bs, ok := w.g.brokers.Status(w.g.policy.Load(), sess.id); ok {
+		http.Error(rw, brokeredStoreError(bs.Ref), http.StatusConflict)
 		return
 	}
 	// Dispatch by integration's flow type. openai_device uses the
