@@ -256,6 +256,47 @@ When a persisted body is truncated to the `body_storage` cap, the
 action details page renders a **truncated** badge on that body section
 so you know you are looking at a prefix, not the whole body.
 
+## Audit log export
+
+The gateway deletes old request rows (`actions_keep`), and it forgets an
+enrolled peer when the peer is reaped. To keep an audit trail outside the
+gateway, add an `audit_log {}` block. The gateway then writes one JSON
+line for each persisted request and for each enrolled peer session start
+and end. Ship the lines with your log collector.
+
+```hcl
+gateway {
+  audit_log {
+    path = "-" # stdout; or a file such as "/var/log/clawpatrol/audit.jsonl"
+  }
+}
+```
+
+- `path` is required. `"-"` writes to stdout. Gateway log lines go to
+  stderr, so stdout holds only audit records. A file path is created with
+  mode 0600 and opened for append. The gateway does not rotate the file
+  and keeps it open, so rotate it with `copytruncate`.
+- Request and response headers and bodies are left out. Set
+  `include_headers` or `include_bodies` to add them. Bodies can hold
+  secrets and personal data. The request path, with its query string, is
+  always included, as it is on the dashboard.
+- Export does not slow down requests. When the queue (`queue_size`,
+  default 8192) is full, the gateway drops new records and logs the count
+  once a minute.
+- Changes take effect on restart.
+
+Each line has `ts`, `kind`, `gateway` (the host name) and one payload:
+
+| `kind` | Payload |
+|--------|---------|
+| `request` | `request`: the action row. For an enrolled peer, `request.peer` holds the enrollment identity. |
+| `peer_session_started` | `session`: peer IP, public key, subject, name, owner, profile, authorizer and its metadata (Pod name, namespace, UID, ServiceAccount, node). |
+| `peer_session_ended` | `session`: the same fields plus `ended_at` and `end_reason` (`reaped`, `deregistered`, `replaced`, `reregistered`, `removed` or `missing`). |
+
+```json
+{"ts":"2026-12-21T15:04:05.123Z","kind":"request","gateway":"clawpatrol-0","request":{"id":"0193…","mode":"https","agent_ip":"10.55.0.12","host":"api.github.com","method":"GET","path":"/user","status":"200","action":"allow","peer":{"session_id":"0193…","subject_key":"kubernetes:agents:6f1c…","display_name":"agents/runner-7","metadata":{"pod_name":"runner-7","pod_namespace":"agents"}}}}
+```
+
 ## Run under systemd
 
 For anything beyond a quick test, run the gateway as a dedicated

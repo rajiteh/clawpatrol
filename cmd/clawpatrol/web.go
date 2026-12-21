@@ -2848,6 +2848,8 @@ type Sink struct {
 	// peerLookup stamps Event.Peer in drain. Set once after the gateway
 	// is built; see SetPeerLookup.
 	peerLookup atomic.Pointer[func(ip string, ts time.Time) *EventPeer]
+	// audit exports persisted events (gateway.audit_log); nil when off.
+	audit atomic.Pointer[auditLog]
 }
 
 func NewSink(db *sql.DB, buf int) (*Sink, error) {
@@ -2990,6 +2992,13 @@ func (s *Sink) Emit(e Event) {
 
 func (s *Sink) Drops() uint64 { return s.drops.Load() }
 
+// SetAudit installs the audit log exporter. Close closes it.
+func (s *Sink) SetAudit(a *auditLog) {
+	if s != nil {
+		s.audit.Store(a)
+	}
+}
+
 // SetPeerLookup installs the resolver that stamps Event.Peer.
 func (s *Sink) SetPeerLookup(fn func(ip string, ts time.Time) *EventPeer) {
 	if s != nil {
@@ -3017,7 +3026,8 @@ func (s *Sink) Close(ctx context.Context) error {
 	})
 	select {
 	case <-s.done:
-		return nil
+		// The audit log goes last: drain has queued every event.
+		return s.audit.Load().Close(ctx)
 	case <-ctx.Done():
 		return ctx.Err()
 	}
@@ -3074,6 +3084,9 @@ func (s *Sink) drain() {
 				e.Endpoint, e.Rule, e.Credential,
 				e.Approver, e.ApproverType, e.ApproverBy,
 				peerSessionCol(e.Peer), peerSubjectCol(e.Peer), peerNameCol(e.Peer))
+		}
+		if persist {
+			s.audit.Load().request(e)
 		}
 
 		// Marshal once per event regardless of subscriber count. Old

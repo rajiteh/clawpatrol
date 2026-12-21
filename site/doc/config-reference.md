@@ -52,6 +52,7 @@ The gateway block carries operational settings — listen addresses, the WireGua
 | `actions_keep` | `string` | no | The global default retention floor for the actions table (captured request/response logs — the gateway's largest table). Rows whose ts_ns is older than this are deleted by the background sweeper. Each endpoint may override this with its own `retention = "..."`. Default 720h (30d), "0" / "off" disables the default sweep (per-endpoint retention still applies). time.ParseDuration format. |
 | `limits` | `block` | no | Limits, if present, overrides the two gateway-wide body-size limits (rules-engine body buffer and persisted action body storage). nil uses the DefaultBody*Limit constants, which match today's hardcoded behavior. |
 | `genai_telemetry` | `block` | no | GenAITelemetry, if present, enables export of OpenTelemetry GenAI semantic-convention spans (gen_ai.*) for intercepted LLM requests. Requires the OTLP exporter to be configured (OTEL_EXPORTER_OTLP_ENDPOINT); without it there is nothing to export to. The block is opt-in: when absent, no gen_ai.* spans are emitted and there is no added per-request overhead. |
+| `audit_log` | `block` | no | AuditLog, if present, writes persisted request events and enrolled peer session starts and ends as JSON lines to a file or stdout. See AuditLogBlock. |
 | `wireguard` | `block` | no | WireGuard, if present, enables the embedded userspace WireGuard server. Required block when running WG-mode deployments. |
 | `tailscale` | `block` | no | Tailscale, if present, enables the embedded tsnet node and the Tailscale control plane (OAuth key minting, exit-node routing). Both transports may be enabled simultaneously. |
 | `secrets` | `block` | no | Sets options for the secret sources that credential `secret` blocks read. Optional: every field has a default. |
@@ -87,6 +88,22 @@ intercepted LLM requests (gen_ai.* attributes — semconv v1.27.0).
 | Attribute | Type | Required | Description |
 |-----------|------|----------|-------------|
 | `include_message_content` | `bool` | no | Additionally captures and exports the prompt/completion message content via the GenAI content convention (the gen_ai.input.messages, gen_ai.output.messages, and gen_ai.system_instructions span attributes), and enriches gen_ai.tool.definitions with each tool's description and JSON schema. Default false: message content can be large and sensitive, so it is only captured when an operator explicitly opts in. Independent of the base span export — the gen_ai.* attribute span emits regardless of this flag, including gen_ai.tool.definitions with each tool's name and type. |
+
+**Nested block `audit_log {}`:**
+
+The body of the `audit_log { ... }` sub-block inside
+`gateway { ... }`. Presence of the block writes every persisted
+request event and every enrolled peer session start and end as JSON
+lines to a file or stdout, so a log collector can keep the audit
+trail after the gateway's own retention. Changes take effect on
+gateway restart.
+
+| Attribute | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `path` | `string` | no | Appends one JSON line per record to this file (created 0600). "-" writes to stdout, for a log collector that reads container output. Required. The gateway does not rotate or reopen the file; rotate it with copytruncate. |
+| `include_headers` | `bool` | no | Adds the captured request and response headers to request records. Default false. |
+| `include_bodies` | `bool` | no | Adds the captured request and response bodies to request records. Bodies can hold secrets and personal data. Default false. |
+| `queue_size` | `int` | no | Bounds the records buffered for export. When the queue is full, new records are dropped and counted, and request handling does not wait. Default 8192. |
 
 **Nested block `wireguard {}`:**
 
