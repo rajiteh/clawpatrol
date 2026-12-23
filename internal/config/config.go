@@ -192,6 +192,19 @@ type GatewaySettings struct {
 	// a plugin persists to disk under it). Defaults to ${HOME}/.clawpatrol.
 	StateDir string `hcl:"state_dir,optional"`
 
+	// CACertFile is a PEM file with the MITM CA certificate. When set
+	// with ca_key_file, the gateway loads its CA from these files on
+	// every boot instead of the CA it mints into clawpatrol.db. The
+	// file must hold exactly one CA certificate with certSign key
+	// usage. Changing it requires a restart.
+	CACertFile string `hcl:"ca_cert_file,optional"`
+
+	// CAKeyFile is a PEM file with the unencrypted private key for
+	// ca_cert_file, in PKCS#1, PKCS#8 or SEC1 form (the formats
+	// cert-manager writes). Set both files or neither. The key never
+	// enters the database. Changing it requires a restart.
+	CAKeyFile string `hcl:"ca_key_file,optional"`
+
 	// DashboardSessionTTL is how long a dashboard login session stays
 	// valid after the operator types the password. time.ParseDuration
 	// format ("24h", "30m"). Default 24h.
@@ -583,6 +596,12 @@ func (g *Gateway) DashboardConfigWrites() bool {
 
 // StateDir returns the configured state directory, or empty string.
 func (g *Gateway) StateDir() string { return g.settings().StateDir }
+
+// CAFiles returns the configured MITM CA cert and key paths, or empty.
+func (g *Gateway) CAFiles() (certFile, keyFile string) {
+	s := g.settings()
+	return s.CACertFile, s.CAKeyFile
+}
 
 // ResolvedStateDir returns the effective state directory: the
 // configured state_dir, or ${HOME}/.clawpatrol when unset. This is the
@@ -1271,6 +1290,14 @@ func validateOperational(gw *Gateway) hcl.Diagnostics {
 			Detail:   "The config must declare a top-level `gateway { ... }` block with operational settings (state_dir, public_url, the wireguard/tailscale transport sub-blocks, etc.).",
 		})
 		return diags
+	}
+
+	if (gw.Settings.CACertFile == "") != (gw.Settings.CAKeyFile == "") {
+		diags = append(diags, &hcl.Diagnostic{
+			Severity: hcl.DiagError,
+			Summary:  "Incomplete external CA",
+			Detail:   "Set both `ca_cert_file` and `ca_key_file` in the `gateway { ... }` block, or neither.",
+		})
 	}
 
 	if !gw.IsWireGuardEnabled() && !gw.IsTailscaleEnabled() {

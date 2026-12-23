@@ -1053,6 +1053,7 @@ func (g *Gateway) reloadConfigFromFileLocked(path string) error {
 	}
 	// Hot-swap the operational *config.Gateway too. Listen / CA dir /
 	// Tailscale process / log_path changes are still restart-only.
+	logCAFilesReload(g.cfg.Load(), next)
 	if prev := g.cfg.Load(); prev != nil && prev.LogPath() != next.LogPath() {
 		log.Printf("config reload: log_path changed to %q; takes effect on restart", next.LogPath())
 	}
@@ -3997,7 +3998,7 @@ func runGateway(args []string) {
 	// available during a plugin's Build callback on this first load — see
 	// pluginsdk.State.
 	pluginMgr.SetBlobStore(blobs)
-	certs, err := loadOrMintCA(db)
+	certs, err := loadGatewayCA(db, cfg)
 	if err != nil {
 		log.Fatalf("ca: %v", err)
 	}
