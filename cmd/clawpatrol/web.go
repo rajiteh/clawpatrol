@@ -99,6 +99,9 @@ type webRoute struct {
 	Path    string
 	Auth    authRequirement
 	Handler http.HandlerFunc
+	// Bridge says who in a Kubernetes deployment calls the route, which decides
+	// where it is served when `enrollment_listen` is set.
+	Bridge bridgeUse
 }
 
 type principalKind string
@@ -243,7 +246,7 @@ func (w *webMux) handler() http.Handler {
 func (w *webMux) routes() []webRoute {
 	return []webRoute{
 		{Method: http.MethodGet, Path: "/info", Auth: authPublic, Handler: w.serveInfo},
-		{Method: http.MethodGet, Path: "/readyz", Auth: authPublic, Handler: w.serveReadyz},
+		{Method: http.MethodGet, Path: "/readyz", Auth: authPublic, Handler: w.serveReadyz, Bridge: bridgeProbe},
 		{Method: http.MethodGet, Path: "/ca.crt", Auth: authPublic, Handler: w.serveCA},
 		// /api/whoami + /api/agents are gone — superseded by /api/state.
 		// /api/status stays because DevicePage scopes it with ?profile=.
@@ -284,11 +287,11 @@ func (w *webMux) routes() []webRoute {
 		{Method: http.MethodPost, Path: "/api/onboard/approve", Auth: authDashboardOrTailnetOperator, Handler: w.apiOnboardApprove},
 		{Method: http.MethodGet, Path: "/api/onboard/lookup", Auth: authTailnetOperator, Handler: w.apiOnboardLookup},
 		{Method: http.MethodPost, Path: "/api/onboard/claim", Auth: authPublic, Handler: w.apiOnboardClaim},
-		{Method: http.MethodGet, Path: "/api/env-pushdown", Auth: authSelfAuthenticating, Handler: w.apiEnvPushdown},
+		{Method: http.MethodGet, Path: "/api/env-pushdown", Auth: authSelfAuthenticating, Handler: w.apiEnvPushdown, Bridge: bridgeShared},
 		{Method: http.MethodPost, Path: "/api/peer/tsnet/register", Auth: authSelfAuthenticating, Handler: w.apiPeerTsnetRegister},
-		{Method: http.MethodPost, Path: enrollmentRegisterPath, Auth: authSelfAuthenticating, Handler: w.apiEnrollmentRegister},
+		{Method: http.MethodPost, Path: enrollmentRegisterPath, Auth: authSelfAuthenticating, Handler: w.apiEnrollmentRegister, Bridge: bridgeOnly},
 		// DELETE deregisters; the handler checks the peer API token.
-		{Method: http.MethodDelete, Path: enrollmentRegisterPath, Auth: authSelfAuthenticating, Handler: w.apiEnrollmentRegister},
+		{Method: http.MethodDelete, Path: enrollmentRegisterPath, Auth: authSelfAuthenticating, Handler: w.apiEnrollmentRegister, Bridge: bridgeOnly},
 		{Method: http.MethodGet, Path: "/api/enrollment/peers", Auth: authDashboard, Handler: w.apiEnrollmentList},
 		// /__login is the auth point itself — it MUST be reachable
 		// without a credential. The handler dispatches on r.Method

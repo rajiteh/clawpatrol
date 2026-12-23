@@ -41,6 +41,10 @@ func dumpSettings(s *GatewaySettings) map[string]any {
 		}
 	}
 	setStr("dashboard_listen", s.DashboardListen)
+	if s.DashboardDenyEnrolledPeers {
+		out["dashboard_deny_enrolled_peers"] = true
+	}
+	setStr("enrollment_listen", s.EnrollmentListen)
 	if len(s.DashboardHosts) > 0 {
 		out["dashboard_hosts"] = s.DashboardHosts
 	}

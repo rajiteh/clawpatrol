@@ -6,8 +6,10 @@
 # profile.hcl, which the Kubernetes Secret checks replace with
 # secrets/secrets.hcl.
 gateway {
-  dashboard_listen = "0.0.0.0:8080"
-  state_dir        = "/opt/clawpatrol"
+  dashboard_listen              = "127.0.0.1:8080"
+  enrollment_listen             = "0.0.0.0:8081"
+  dashboard_deny_enrolled_peers = true
+  state_dir                     = "/opt/clawpatrol"
 
   # Short so the Kubernetes Secret checks see a changed Secret quickly.
   secrets {
