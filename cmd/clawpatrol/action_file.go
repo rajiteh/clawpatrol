@@ -7,7 +7,8 @@ package main
 // `match` is the runner's assertion (verdict + rule + endpoint).
 // `action` is the recorded request: a host, optional credential /
 // peer_ip, and exactly one facet-keyed block (`http`, `k8s`, `sql`,
-// `ssh`).
+// `ssh`, `net`). A `net` action names the peer's `profile` instead of
+// a host or an endpoint.
 // Each facet block carries ONLY that facet's CEL-visible fields —
 // the same vocabulary rules read in `condition = "<facet>.<field>"`.
 // Connection-level fields (host, credential, peer_ip) sit outside
@@ -18,6 +19,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"sort"
 	"strings"
@@ -57,6 +59,48 @@ type Action struct {
 	K8s        *K8sAction  `json:"k8s,omitempty"`
 	SQL        *SQLAction  `json:"sql,omitempty"`
 	SSH        *SSHAction  `json:"ssh,omitempty"`
+	// Profile is the peer's profile for a `net` action. Empty under a
+	// config that declares no profiles.
+	Profile string     `json:"profile,omitempty"`
+	Net     *NetAction `json:"net,omitempty"`
+}
+
+// NetAction carries the `net.*` CEL view of one relayed flow.
+// dst_host defaults to the first of dst_hosts, and dst_hosts to
+// [dst_host].
+type NetAction struct {
+	Proto    string   `json:"proto"`
+	DstIP    string   `json:"dst_ip"`
+	DstPort  int      `json:"dst_port"`
+	DstHost  string   `json:"dst_host,omitempty"`
+	DstHosts []string `json:"dst_hosts,omitempty"`
+}
+
+// Flow converts the action to the flow the `net` rules match.
+func (n *NetAction) Flow() (config.NetFlow, error) {
+	proto := strings.ToLower(n.Proto)
+	if proto != config.NetProtoTCP && proto != config.NetProtoUDP {
+		return config.NetFlow{}, fmt.Errorf("net.proto %q must be tcp or udp", n.Proto)
+	}
+	ip, err := netip.ParseAddr(n.DstIP)
+	if err != nil {
+		return config.NetFlow{}, fmt.Errorf("net.dst_ip: %w", err)
+	}
+	if n.DstPort < 1 || n.DstPort > 65535 {
+		return config.NetFlow{}, fmt.Errorf("net.dst_port %d is not in 1-65535", n.DstPort)
+	}
+	f := config.NetFlow{Proto: proto, IP: ip.Unmap(), Port: uint16(n.DstPort)}
+	for _, h := range n.DstHosts {
+		f.Hosts = append(f.Hosts, strings.ToLower(strings.TrimSuffix(h, ".")))
+	}
+	f.Host = strings.ToLower(strings.TrimSuffix(n.DstHost, "."))
+	switch {
+	case f.Host == "" && len(f.Hosts) > 0:
+		f.Host = f.Hosts[0]
+	case f.Host != "" && len(f.Hosts) == 0:
+		f.Hosts = []string{f.Host}
+	}
+	return f, nil
 }
 
 // HTTPAction carries the `http.*` CEL view: method / path / query /
@@ -150,6 +194,8 @@ func (a *Action) unmarshal(data []byte) error {
 		K8s        json.RawMessage `json:"k8s,omitempty"`
 		SQL        json.RawMessage `json:"sql,omitempty"`
 		SSH        json.RawMessage `json:"ssh,omitempty"`
+		Profile    string          `json:"profile"`
+		Net        json.RawMessage `json:"net,omitempty"`
 	}
 	var raw rawAction
 	if err := strictDecode(data, "action", &raw); err != nil {
@@ -158,6 +204,7 @@ func (a *Action) unmarshal(data []byte) error {
 	a.Host = raw.Host
 	a.Credential = raw.Credential
 	a.PeerIP = raw.PeerIP
+	a.Profile = raw.Profile
 	count := 0
 	if len(raw.HTTP) > 0 {
 		count++
@@ -192,8 +239,22 @@ func (a *Action) unmarshal(data []byte) error {
 			return fmt.Errorf("ssh: verb is required")
 		}
 	}
+	if len(raw.Net) > 0 {
+		count++
+		if err := strictDecode(raw.Net, "net", &a.Net); err != nil {
+			return err
+		}
+		if _, err := a.Net.Flow(); err != nil {
+			return err
+		}
+		if a.Host != "" || a.Credential != "" {
+			return fmt.Errorf("net: action.host and action.credential do not apply; set net.dst_host")
+		}
+	} else if a.Profile != "" {
+		return fmt.Errorf("action.profile applies only to a net action")
+	}
 	if count != 1 {
-		return fmt.Errorf("action: exactly one of http/k8s/sql/ssh is required, found %d", count)
+		return fmt.Errorf("action: exactly one of http/k8s/sql/ssh/net is required, found %d", count)
 	}
 	return nil
 }
