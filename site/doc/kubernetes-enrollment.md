@@ -570,9 +570,42 @@ devices. Their device page shows:
 The profile is read-only because it comes from the Pod label. Manual deletion
 is hidden because enrolled peers are managed by deregistration and the reaper.
 
-Request history is keyed by peer IP. The gateway assigns addresses next-fit,
-so an address that a Pod releases is reused only after the rest of the subnet.
-A new Pod that gets a reused address can still see the earlier Pod's history.
+The device page lists requests by peer IP. The gateway assigns addresses
+next-fit, so an address that a Pod releases is reused only after the rest of
+the subnet. A new Pod that gets a reused address can still show the earlier
+Pod's requests on its device page. Each request row shows the identity of
+the peer that sent it, so you can tell them apart.
+
+### Peer history
+
+The gateway records each enrollment session, from register to deregister,
+reap or replacement. The record keeps the identity after the peer and its
+device row are gone:
+
+- subject, display name, owner and profile,
+- authorizer and its metadata (Pod name, namespace, UID, ServiceAccount and
+  node),
+- peer IP and WireGuard public key, and
+- start time, end time and end reason (`reaped`, `deregistered`, `replaced`,
+  `reregistered`, `removed` or `missing`).
+
+Each request row stores its session. The request list and the request detail
+page show the peer identity.
+
+The dashboard groups sessions by subject, so one Pod is one peer. When a bridge
+registers again with a new key, for example after it restarts, the Pod gets a
+new session (the old one ends `reregistered`) but stays one peer. **History**
+in the top bar lists the peers, with search, an open/ended filter and paging.
+A peer page shows the identity, every session with its key, and the requests
+of all sessions, also after the Pod is reaped. The enrollment panel on a device
+page links to its peer page.
+
+A Pod that enrolled before the gateway had peer history gets a session that
+starts at its enrollment time, but its earlier requests have no session.
+
+A session ends `missing` when the gateway starts and the peer is gone. The
+actions sweep deletes an ended session after `actions_keep` when no request
+row refers to it.
 
 ## Deployment hardening
 

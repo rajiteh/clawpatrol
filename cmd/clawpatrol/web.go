@@ -293,6 +293,8 @@ func (w *webMux) routes() []webRoute {
 		// DELETE deregisters; the handler checks the peer API token.
 		{Method: http.MethodDelete, Path: enrollmentRegisterPath, Auth: authSelfAuthenticating, Handler: w.apiEnrollmentRegister, Bridge: bridgeOnly},
 		{Method: http.MethodGet, Path: "/api/enrollment/peers", Auth: authDashboard, Handler: w.apiEnrollmentList},
+		{Method: http.MethodGet, Path: peerHistoryPath, Auth: authDashboard, Handler: w.apiPeerHistory},
+		{Method: http.MethodGet, Path: peerHistoryPath + "/", Auth: authDashboard, Handler: w.apiPeerHistory},
 		// /__login is the auth point itself — it MUST be reachable
 		// without a credential. The handler dispatches on r.Method
 		// (GET renders the form, POST validates + mints a session
@@ -2064,7 +2066,9 @@ func (w *webMux) loadAction(actionID string) (*Event, error) {
 	e.Approver = approver.String
 	e.ApproverType = approverType.String
 	e.ApproverBy = approverBy.String
-	return &e, nil
+	evs := []Event{e}
+	attachEventPeers(w.g.db, evs)
+	return &evs[0], nil
 }
 
 func (w *webMux) apiActionByID(
@@ -2766,6 +2770,10 @@ type Event struct {
 	Frame     string `json:"frame,omitempty"`
 	Direction string `json:"direction,omitempty"`
 
+	// Peer is the enrollment identity of the peer on AgentIP, nil for
+	// peers that did not enroll. See peer_audit.go.
+	Peer *EventPeer `json:"peer,omitempty"`
+
 	// Family identifies which protocol-family facet emitted this
 	// event ("http", "sql", "k8s", or a future plugin's name).
 	// Persisted as a dedicated column on actions so analytics can
@@ -2839,6 +2847,10 @@ type Sink struct {
 	// subscribers. Gateway shutdown waits on this before db.Close so
 	// in-flight events aren't dropped at WAL teardown.
 	done chan struct{}
+
+	// peerLookup stamps Event.Peer in drain. Set once after the gateway
+	// is built; see SetPeerLookup.
+	peerLookup atomic.Pointer[func(ip string, ts time.Time) *EventPeer]
 }
 
 func NewSink(db *sql.DB, buf int) (*Sink, error) {
@@ -2951,6 +2963,7 @@ func readTailEvents(db *sql.DB, n int) ([]Event, error) {
 	for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
 		out[i], out[j] = out[j], out[i]
 	}
+	attachEventPeers(db, out)
 	return out, nil
 }
 
@@ -2979,6 +2992,13 @@ func (s *Sink) Emit(e Event) {
 }
 
 func (s *Sink) Drops() uint64 { return s.drops.Load() }
+
+// SetPeerLookup installs the resolver that stamps Event.Peer.
+func (s *Sink) SetPeerLookup(fn func(ip string, ts time.Time) *EventPeer) {
+	if s != nil {
+		s.peerLookup.Store(&fn)
+	}
+}
 
 // Close stops the sink from accepting new events and waits for the
 // drain goroutine to persist anything already buffered, capped by
@@ -3014,6 +3034,9 @@ func (s *Sink) drain() {
 		// double-count requests in the request-history view and bloat
 		// the table for long-poll / WS sessions.
 		persist := e.Phase == "" || e.Phase == "end"
+		if fn := s.peerLookup.Load(); fn != nil && e.Peer == nil && e.AgentIP != "" {
+			e.Peer = (*fn)(e.AgentIP, e.Ts)
+		}
 		if persist && e.ID == "" {
 			// Some connection-oriented endpoint runtimes emit a single terminal
 			// event instead of the HTTP start/end pair. Give those events a
@@ -3041,8 +3064,9 @@ func (s *Sink) drain() {
 				  req_body, resp_body, req_body_state, resp_body_state, req_transformed,
 				  req_headers, resp_headers, extra,
 				  endpoint, rule, credential,
-				  approver, approver_type, approver_by)
-				VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+				  approver, approver_type, approver_by,
+				  peer_session, peer_subject, peer_name)
+				VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 			`, e.ID, e.Ts.UnixNano(), e.Mode, e.Family, e.AgentIP,
 				e.Host, e.Method, e.Path, e.Status,
 				e.In, e.Out, e.Ms, e.Action, e.Reason,
@@ -3051,7 +3075,8 @@ func (s *Sink) drain() {
 				string(rqhJSON), string(rshJSON),
 				string(extraJSON),
 				e.Endpoint, e.Rule, e.Credential,
-				e.Approver, e.ApproverType, e.ApproverBy)
+				e.Approver, e.ApproverType, e.ApproverBy,
+				peerSessionCol(e.Peer), peerSubjectCol(e.Peer), peerNameCol(e.Peer))
 		}
 
 		// Marshal once per event regardless of subscriber count. Old
