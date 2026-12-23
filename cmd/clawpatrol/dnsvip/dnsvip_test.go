@@ -697,13 +697,13 @@ func TestForwardUpstreamNodataForHTTPSAndSVCB(t *testing.T) {
 	}
 }
 
-// TestPersistLockedWrapsErrors closes the DB out from under an
+// TestFlushWrapsErrors closes the DB out from under an
 // allocator that's already been seeded with an allocation, then drives
-// a rebuild that has to call persistLocked. The closed connection
+// a rebuild that has to flush. The closed connection
 // surfaces as a sql.ErrConnDone (or similar); we just need the dnsvip
 // wrapper to keep its "dnsvip: ..." prefix so operators can tell the
 // VIP allocator is the source.
-func TestPersistLockedWrapsErrors(t *testing.T) {
+func TestFlushWrapsErrors(t *testing.T) {
 	db := testDB(t)
 	a, err := New(db, DefaultCIDR4, DefaultCIDR6)
 	if err != nil {
@@ -714,7 +714,7 @@ func TestPersistLockedWrapsErrors(t *testing.T) {
 	}
 
 	// Close the db. The next RebuildFromPolicy will mutate the
-	// in-memory state and then try to persistLocked, which has to
+	// in-memory state and then try to flush, which has to
 	// surface a wrapped error rather than the bare driver text.
 	if err := db.Close(); err != nil {
 		t.Fatalf("db.Close: %v", err)

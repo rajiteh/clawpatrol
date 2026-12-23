@@ -141,7 +141,11 @@ type entry struct {
 // calls RebuildFromPolicy on every policy load to reconcile
 // allocations against the current endpoint set.
 type Allocator struct {
-	db    *sql.DB
+	db *sql.DB
+	// writeMu serialises flush. Lock order: writeMu, then mu.
+	writeMu sync.Mutex
+	// dirty holds IDs whose DB row is stale. Guarded by mu.
+	dirty map[uint32]struct{}
 	cidr4 netip.Prefix
 	cidr6 netip.Prefix
 
@@ -209,6 +213,7 @@ func New(db *sql.DB, cidr4, cidr6 netip.Prefix) (*Allocator, error) {
 		byV6:      map[netip.Addr]*entry{},
 		endpoints: map[string][]EndpointHit{},
 		used:      map[uint32]struct{}{},
+		dirty:     map[uint32]struct{}{},
 	}
 	if err := a.load(); err != nil {
 		return nil, err
@@ -233,11 +238,13 @@ func (a *Allocator) load() error {
 		v4a, err := netip.ParseAddr(v4)
 		if err != nil {
 			log.Printf("dnsvip: dropping persisted entry %s — bad v4 %q: %v", host, v4, err)
+			a.markDirtyLocked(uint32(id))
 			continue
 		}
 		v6a, err := netip.ParseAddr(v6)
 		if err != nil {
 			log.Printf("dnsvip: dropping persisted entry %s — bad v6 %q: %v", host, v6, err)
+			a.markDirtyLocked(uint32(id))
 			continue
 		}
 		// Defensive: skip entries whose VIPs fall outside the
@@ -245,6 +252,7 @@ func (a *Allocator) load() error {
 		// boots). They'll be reallocated fresh on next rebuild.
 		if !a.cidr4.Contains(v4a) || !a.cidr6.Contains(v6a) {
 			log.Printf("dnsvip: dropping persisted entry %s — VIP outside configured CIDRs", host)
+			a.markDirtyLocked(uint32(id))
 			continue
 		}
 		e := &entry{ID: uint32(id), Hostname: host, V4: v4a, V6: v6a}
@@ -254,42 +262,6 @@ func (a *Allocator) load() error {
 		a.used[e.ID] = struct{}{}
 	}
 	return rows.Err()
-}
-
-// persistLocked rewrites the dnsvip_allocations table to match the
-// in-memory byName state. Wrapped in a tx so a crash mid-rebuild
-// leaves the previous table intact — same atomicity the old
-// rename-an-atomic-file path had.
-func (a *Allocator) persistLocked() error {
-	if a.db == nil {
-		return nil
-	}
-	tx, err := a.db.Begin()
-	if err != nil {
-		return fmt.Errorf("dnsvip: begin tx: %w", err)
-	}
-	defer func() { _ = tx.Rollback() }()
-	if _, err := tx.Exec(`DELETE FROM dnsvip_allocations`); err != nil {
-		return fmt.Errorf("dnsvip: delete allocations: %w", err)
-	}
-	// Sort for determinism; aids replica diffing + log scanning.
-	entries := make([]*entry, 0, len(a.byName))
-	for _, e := range a.byName {
-		entries = append(entries, e)
-	}
-	sort.Slice(entries, func(i, j int) bool { return entries[i].ID < entries[j].ID })
-	for _, e := range entries {
-		if _, err := tx.Exec(
-			`INSERT INTO dnsvip_allocations (id, hostname, v4, v6) VALUES (?, ?, ?, ?)`,
-			e.ID, e.Hostname, e.V4.String(), e.V6.String(),
-		); err != nil {
-			return fmt.Errorf("dnsvip: insert id=%d host=%q: %w", e.ID, e.Hostname, err)
-		}
-	}
-	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("dnsvip: commit: %w", err)
-	}
-	return nil
 }
 
 // vipForID derives the (v4, v6) pair for an ID. v4 occupies the last
@@ -336,6 +308,7 @@ func (a *Allocator) makeEntry(id uint32, hostname string) *entry {
 	a.byV4[v4] = e
 	a.byV6[v6] = e
 	a.used[id] = struct{}{}
+	a.markDirtyLocked(id)
 	return e
 }
 
@@ -343,7 +316,7 @@ func (a *Allocator) makeEntry(id uint32, hostname string) *entry {
 // compiled policy. Hostnames newly in policy get fresh VIP pairs;
 // hostnames that disappeared have their pair freed back to the
 // free-list. The endpoint→hit map is rebuilt from scratch every
-// time. Persists on success.
+// time. Persists the changed rows on success, outside the lock.
 //
 // Wildcard hosts (`hosts = ["*.foo.com"]`) don't pre-allocate VIPs;
 // they install a pattern binding instead, and a lazy allocation
@@ -357,7 +330,13 @@ func (a *Allocator) RebuildFromPolicy(policy *config.CompiledPolicy) error {
 		return nil
 	}
 	required, patterns := collectRequiredHosts(policy)
+	if err := a.rebuildLocked(required, patterns); err != nil {
+		return err
+	}
+	return a.flush()
+}
 
+func (a *Allocator) rebuildLocked(required map[string][]EndpointHit, patterns []patternBinding) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 
@@ -377,6 +356,7 @@ func (a *Allocator) RebuildFromPolicy(policy *config.CompiledPolicy) error {
 		delete(a.byV6, e.V6)
 		delete(a.used, e.ID)
 		a.free = append(a.free, e.ID)
+		a.markDirtyLocked(e.ID)
 	}
 	// Allocate new exact entries in deterministic hostname order
 	// so persisted IDs match across machines that load the same
@@ -412,8 +392,7 @@ func (a *Allocator) RebuildFromPolicy(policy *config.CompiledPolicy) error {
 			a.endpoints[hostname] = p.Hits
 		}
 	}
-
-	return a.persistLocked()
+	return nil
 }
 
 // matchPatternBindings returns the most specific (longest pattern)
@@ -738,12 +717,22 @@ func (a *Allocator) intercepts(hostname string) bool {
 	return a.lazyAllocateForPattern(hostname)
 }
 
-// lazyAllocateForPattern reserves a VIP for hostname under the write
-// lock. Returns true on success, false on pool exhaustion or DB
-// failure (the gateway logs the failure and the agent's DNS query
-// falls through to the upstream resolver — better than handing back a
-// half-built entry).
+// lazyAllocateForPattern reserves a VIP for hostname, then persists
+// it outside a.mu so other readers do not wait on the DB. Returns
+// false on pool exhaustion or when no pattern matches (the agent's
+// DNS query falls through to the upstream resolver). A DB failure is
+// logged and the row stays dirty for the next flush.
 func (a *Allocator) lazyAllocateForPattern(hostname string) bool {
+	if !a.lazyAllocateLocked(hostname) {
+		return false
+	}
+	if err := a.flush(); err != nil {
+		log.Printf("dnsvip: persist lazy %q: %v", hostname, err)
+	}
+	return true
+}
+
+func (a *Allocator) lazyAllocateLocked(hostname string) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	// Re-check under the write lock: a concurrent query might have
@@ -760,11 +749,6 @@ func (a *Allocator) lazyAllocateForPattern(hostname string) bool {
 		return false
 	}
 	a.endpoints[hostname] = binding.Hits
-	if err := a.persistLocked(); err != nil {
-		log.Printf("dnsvip: persist lazy %q: %v", hostname, err)
-		// State is still consistent in memory; persistence will
-		// retry on the next allocation.
-	}
 	return true
 }
 
