@@ -99,7 +99,7 @@ type webRoute struct {
 	Path    string
 	Auth    authRequirement
 	Handler http.HandlerFunc
-	// Bridge says whether `clawpatrol bridge` calls the route, which decides
+	// Bridge says who in a Kubernetes deployment calls the route, which decides
 	// where it is served when `enrollment_listen` is set.
 	Bridge bridgeUse
 }
@@ -246,7 +246,7 @@ func (w *webMux) handler() http.Handler {
 func (w *webMux) routes() []webRoute {
 	return []webRoute{
 		{Method: http.MethodGet, Path: "/info", Auth: authPublic, Handler: w.serveInfo},
-		{Method: http.MethodGet, Path: "/readyz", Auth: authPublic, Handler: w.serveReadyz},
+		{Method: http.MethodGet, Path: "/readyz", Auth: authPublic, Handler: w.serveReadyz, Bridge: bridgeProbe},
 		{Method: http.MethodGet, Path: "/ca.crt", Auth: authPublic, Handler: w.serveCA},
 		// /api/whoami + /api/agents are gone — superseded by /api/state.
 		// /api/status stays because DevicePage scopes it with ?profile=.

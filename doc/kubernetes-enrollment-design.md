@@ -308,10 +308,11 @@ workloads get the same mux unless the operator turns it off:
   error denies. The setting is read from the live config, so a reload
   applies it.
 - `enrollment_listen`: a second HTTP server whose handler,
-  `enrollmentOnlyHandler`, passes only the three requests above to a full web
-  handler and returns 404 for all others. The three routes are
-  `authSelfAuthenticating`, so the CSRF and auth gates pass them without a
-  dashboard password. When it is set, the routable-listener check in
+  `enrollmentOnlyHandler`, passes only the three requests above and `GET
+  /readyz` to a full web handler and returns 404 for all others. The three
+  routes are `authSelfAuthenticating`, so the CSRF and auth gates pass them
+  without a dashboard password. `/readyz` is public: the kubelet probe has no
+  credential and cannot reach a loopback-only dashboard. When it is set, the routable-listener check in
   `validateEnrollmentGateway` applies to it, and `dashboard_listen` can be
   loopback-only. `newDashboardMux` then returns 404 for the register path on
   every dashboard listener (`dashboard_listen`, WireGuard, tsnet), so

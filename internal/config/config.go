@@ -154,9 +154,9 @@ type GatewaySettings struct {
 	DashboardDenyEnrolledPeers bool `hcl:"dashboard_deny_enrolled_peers,optional"`
 
 	// EnrollmentListen is the bind address for a second HTTP server
-	// that serves only the requests a `clawpatrol bridge` sends:
-	// register, deregister and env pushdown. Every other path returns
-	// 404. When set, workloads register only here: the dashboard returns
+	// that serves only the requests a `clawpatrol bridge` sends
+	// (register, deregister and env pushdown) and `GET /readyz` for the
+	// readiness probe. Every other path returns 404. When set, workloads register only here: the dashboard returns
 	// 404 for the register path, and `dashboard_listen` may be
 	// loopback-only. Env pushdown is not enrollment-specific, so it
 	// stays on the dashboard for joined devices. Default unset:

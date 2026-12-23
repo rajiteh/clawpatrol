@@ -79,7 +79,7 @@ profile "default" {
 The enrollment configuration follows these rules:
 
 - **Dashboard isolation:** agents reach only `enrollment_listen`, which serves
-  the bridge's enrollment API. The dashboard stays on loopback, and enrolled
+  the bridge's enrollment API and `/readyz`. The dashboard stays on loopback, and enrolled
   peers get no dashboard inside the tunnel. See "Keep agents away from the
   dashboard".
 - **Authorizer:** The two block labels specify the authorizer type and instance
@@ -691,9 +691,9 @@ reach it. It uses two gateway settings. Both are off by default, so set them
 in your own config:
 
 - **`enrollment_listen = "0.0.0.0:8081"`:** a second HTTP server that serves
-  only the three requests the bridge sends: `POST` and `DELETE
-  /api/enrollment/register`, and `GET /api/env-pushdown`. Every other path
-  returns 404. With it set, workloads register only there: the dashboard
+  only the three requests the bridge sends (`POST` and `DELETE
+  /api/enrollment/register`, and `GET /api/env-pushdown`) and `GET /readyz`
+  for the gateway readiness probe. Every other path returns 404. With it set, workloads register only there: the dashboard
   returns 404 for `/api/enrollment/register`, and `dashboard_listen` can be
   loopback-only, so the agent egress policy allows only the enrollment port.
   The dashboard keeps `/api/env-pushdown`, which `clawpatrol join` devices

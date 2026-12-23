@@ -34,7 +34,7 @@ spec:
           readinessProbe:
             httpGet:
               path: /readyz
-              port: http
+              port: enrollment
             periodSeconds: 5
           volumeMounts:
             - name: config

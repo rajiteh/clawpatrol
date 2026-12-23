@@ -212,7 +212,8 @@ selector, and handling for `410 Gone`.
 
 ### Readiness
 
-The gateway gets a `/readyz` endpoint on the dashboard listener. It returns
+The gateway gets a `/readyz` endpoint on the dashboard listener, and on
+`enrollment_listen` when set. It returns
 `200` when the first scan is complete, or when no credential has a `secret`
 block. Otherwise it returns `503`. The route needs no login, so the body does
 not name Secrets; the gateway log names each Secret that it cannot read. The

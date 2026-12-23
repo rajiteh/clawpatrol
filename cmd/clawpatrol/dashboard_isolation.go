@@ -66,10 +66,14 @@ const (
 	// bridgeShared: the bridge and `clawpatrol join` devices call the route.
 	// Both listeners serve it.
 	bridgeShared
+	// bridgeProbe: the kubelet readiness probe calls the route, not the
+	// bridge. Both listeners serve it, because the probe cannot reach a
+	// loopback-only dashboard.
+	bridgeProbe
 )
 
 var (
-	// enrollmentListenRoutes is the (method, path) set of bridge routes,
+	// enrollmentListenRoutes is the (method, path) set of tagged routes,
 	// the only requests enrollment_listen serves.
 	enrollmentListenRoutes map[[2]string]bool
 	// bridgeOnlyPaths are the paths of bridgeOnly routes. The dashboard
@@ -91,16 +95,17 @@ func bridgeRouteSets(routes []webRoute) (listen map[[2]string]bool, only map[str
 		case bridgeOnly:
 			listen[[2]string{r.Method, r.Path}] = true
 			only[r.Path] = true
-		case bridgeShared:
+		case bridgeShared, bridgeProbe:
 			listen[[2]string{r.Method, r.Path}] = true
 		}
 	}
 	return listen, only
 }
 
-// enrollmentOnlyHandler passes the bridge routes' requests to next, the full
+// enrollmentOnlyHandler passes the tagged routes' requests to next, the full
 // web handler, and returns 404 for all other requests. next keeps its CSRF
-// and auth wrapping; the routes authenticate themselves with a Bearer token.
+// and auth wrapping; the bridge routes authenticate themselves with a Bearer
+// token, and the probe route is public.
 func enrollmentOnlyHandler(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
 		if !enrollmentListenRoutes[[2]string{r.Method, r.URL.Path}] {

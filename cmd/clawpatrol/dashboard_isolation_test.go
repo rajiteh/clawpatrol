@@ -123,6 +123,7 @@ func TestEnrollmentOnlyHandlerRoutes(t *testing.T) {
 		"POST " + enrollmentRegisterPath,
 		"DELETE " + enrollmentRegisterPath,
 		"GET /api/env-pushdown",
+		"GET /readyz",
 	}
 	for _, mp := range allowed {
 		method, path, _ := strings.Cut(mp, " ")
@@ -135,6 +136,7 @@ func TestEnrollmentOnlyHandlerRoutes(t *testing.T) {
 	refused := []string{
 		"GET /", "GET /info", "GET /ca.crt", "GET /api/state", "GET /__login", "POST /__login",
 		"GET " + enrollmentRegisterPath, "PUT " + enrollmentRegisterPath,
+		"POST /readyz", "GET /readyz/",
 		"POST /api/env-pushdown", "GET /api/env-pushdown/", "GET /api//env-pushdown",
 		"GET /api/enrollment/peers", "POST /api/onboard/start", "GET /index.html",
 	}
@@ -246,12 +248,16 @@ func TestDashboardMuxRegisterRoute(t *testing.T) {
 }
 
 // Bridge tags in routes() must stay consistent with auth: the bridge has
-// only its Bearer token, so a tagged route must authenticate itself, and a
-// self-authenticating enrollment route must say how the bridge uses it.
+// only its Bearer token, so a route it calls must authenticate itself, and a
+// self-authenticating enrollment route must say how the bridge uses it. The
+// kubelet has no credential, so a probe route must be public.
 func TestBridgeRouteTags(t *testing.T) {
 	for _, r := range (&webMux{}).routes() {
-		if r.Bridge != bridgeNone && r.Auth != authSelfAuthenticating {
-			t.Errorf("%s %s: Bridge set but Auth is not authSelfAuthenticating", r.Method, r.Path)
+		if (r.Bridge == bridgeOnly || r.Bridge == bridgeShared) && r.Auth != authSelfAuthenticating {
+			t.Errorf("%s %s: the bridge calls it but Auth is not authSelfAuthenticating", r.Method, r.Path)
+		}
+		if r.Bridge == bridgeProbe && r.Auth != authPublic {
+			t.Errorf("%s %s: probe route but Auth is not authPublic", r.Method, r.Path)
 		}
 		if r.Bridge == bridgeNone && r.Auth == authSelfAuthenticating && strings.HasPrefix(r.Path, "/api/enrollment/") {
 			t.Errorf("%s %s: self-authenticating enrollment route without a Bridge tag", r.Method, r.Path)
@@ -261,8 +267,10 @@ func TestBridgeRouteTags(t *testing.T) {
 		{Method: http.MethodPost, Path: "/a", Bridge: bridgeOnly},
 		{Method: http.MethodGet, Path: "/b", Bridge: bridgeShared},
 		{Method: http.MethodGet, Path: "/c"},
+		{Method: http.MethodGet, Path: "/d", Bridge: bridgeProbe},
 	})
-	if len(listen) != 2 || !listen[[2]string{http.MethodPost, "/a"}] || !listen[[2]string{http.MethodGet, "/b"}] {
+	if len(listen) != 3 || !listen[[2]string{http.MethodPost, "/a"}] ||
+		!listen[[2]string{http.MethodGet, "/b"}] || !listen[[2]string{http.MethodGet, "/d"}] {
 		t.Fatalf("listen = %v", listen)
 	}
 	if len(only) != 1 || !only["/a"] {
