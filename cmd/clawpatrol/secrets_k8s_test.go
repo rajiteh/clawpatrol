@@ -385,7 +385,7 @@ func TestGatewaySecretStoreK8sNoFallback(t *testing.T) {
 	f := newFakeSecretGetter()
 	src := newTestK8sSource(f)
 	src.SetPolicy(k8sTestPolicy(), 0)
-	store := newGatewaySecretStore(db, nil, src)
+	store := newGatewaySecretStore(db, nil, src, nil)
 
 	// Before the first fetch: an error, not the SQLite or env value.
 	if sec, err := store.Get("github"); err == nil || len(sec.Bytes) != 0 {
