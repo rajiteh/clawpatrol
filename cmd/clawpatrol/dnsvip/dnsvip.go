@@ -141,7 +141,11 @@ type entry struct {
 // calls RebuildFromPolicy on every policy load to reconcile
 // allocations against the current endpoint set.
 type Allocator struct {
-	db    *sql.DB
+	db *sql.DB
+	// writeMu serialises flush. Lock order: writeMu, then mu.
+	writeMu sync.Mutex
+	// dirty holds IDs whose DB row is stale. Guarded by mu.
+	dirty map[uint32]struct{}
 	cidr4 netip.Prefix
 	cidr6 netip.Prefix
 
@@ -153,6 +157,19 @@ type Allocator struct {
 	patterns  []patternBinding         // wildcard host bindings, longest suffix first
 	free      []uint32                 // recycled IDs
 	used      map[uint32]struct{}      // ID set, for fast in-use check
+
+	// relayCheck decides the agent-chosen resolver before
+	// relayUpstream dials it. Nil allows every resolver.
+	relayCheck func(peer, dstIP string) error
+}
+
+// SetRelayCheck installs the check relayUpstream runs on the resolver
+// address the agent addressed. peer is the source address of the
+// query, "" when the transport does not give one. A non-nil error
+// answers SERVFAIL and sends nothing. Call it before the allocator
+// serves queries.
+func (a *Allocator) SetRelayCheck(check func(peer, dstIP string) error) {
+	a.relayCheck = check
 }
 
 // patternBinding holds one wildcard host declaration plus the
@@ -196,6 +213,7 @@ func New(db *sql.DB, cidr4, cidr6 netip.Prefix) (*Allocator, error) {
 		byV6:      map[netip.Addr]*entry{},
 		endpoints: map[string][]EndpointHit{},
 		used:      map[uint32]struct{}{},
+		dirty:     map[uint32]struct{}{},
 	}
 	if err := a.load(); err != nil {
 		return nil, err
@@ -220,11 +238,13 @@ func (a *Allocator) load() error {
 		v4a, err := netip.ParseAddr(v4)
 		if err != nil {
 			log.Printf("dnsvip: dropping persisted entry %s — bad v4 %q: %v", host, v4, err)
+			a.markDirtyLocked(uint32(id))
 			continue
 		}
 		v6a, err := netip.ParseAddr(v6)
 		if err != nil {
 			log.Printf("dnsvip: dropping persisted entry %s — bad v6 %q: %v", host, v6, err)
+			a.markDirtyLocked(uint32(id))
 			continue
 		}
 		// Defensive: skip entries whose VIPs fall outside the
@@ -232,6 +252,7 @@ func (a *Allocator) load() error {
 		// boots). They'll be reallocated fresh on next rebuild.
 		if !a.cidr4.Contains(v4a) || !a.cidr6.Contains(v6a) {
 			log.Printf("dnsvip: dropping persisted entry %s — VIP outside configured CIDRs", host)
+			a.markDirtyLocked(uint32(id))
 			continue
 		}
 		e := &entry{ID: uint32(id), Hostname: host, V4: v4a, V6: v6a}
@@ -241,42 +262,6 @@ func (a *Allocator) load() error {
 		a.used[e.ID] = struct{}{}
 	}
 	return rows.Err()
-}
-
-// persistLocked rewrites the dnsvip_allocations table to match the
-// in-memory byName state. Wrapped in a tx so a crash mid-rebuild
-// leaves the previous table intact — same atomicity the old
-// rename-an-atomic-file path had.
-func (a *Allocator) persistLocked() error {
-	if a.db == nil {
-		return nil
-	}
-	tx, err := a.db.Begin()
-	if err != nil {
-		return fmt.Errorf("dnsvip: begin tx: %w", err)
-	}
-	defer func() { _ = tx.Rollback() }()
-	if _, err := tx.Exec(`DELETE FROM dnsvip_allocations`); err != nil {
-		return fmt.Errorf("dnsvip: delete allocations: %w", err)
-	}
-	// Sort for determinism; aids replica diffing + log scanning.
-	entries := make([]*entry, 0, len(a.byName))
-	for _, e := range a.byName {
-		entries = append(entries, e)
-	}
-	sort.Slice(entries, func(i, j int) bool { return entries[i].ID < entries[j].ID })
-	for _, e := range entries {
-		if _, err := tx.Exec(
-			`INSERT INTO dnsvip_allocations (id, hostname, v4, v6) VALUES (?, ?, ?, ?)`,
-			e.ID, e.Hostname, e.V4.String(), e.V6.String(),
-		); err != nil {
-			return fmt.Errorf("dnsvip: insert id=%d host=%q: %w", e.ID, e.Hostname, err)
-		}
-	}
-	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("dnsvip: commit: %w", err)
-	}
-	return nil
 }
 
 // vipForID derives the (v4, v6) pair for an ID. v4 occupies the last
@@ -323,6 +308,7 @@ func (a *Allocator) makeEntry(id uint32, hostname string) *entry {
 	a.byV4[v4] = e
 	a.byV6[v6] = e
 	a.used[id] = struct{}{}
+	a.markDirtyLocked(id)
 	return e
 }
 
@@ -330,7 +316,7 @@ func (a *Allocator) makeEntry(id uint32, hostname string) *entry {
 // compiled policy. Hostnames newly in policy get fresh VIP pairs;
 // hostnames that disappeared have their pair freed back to the
 // free-list. The endpoint→hit map is rebuilt from scratch every
-// time. Persists on success.
+// time. Persists the changed rows on success, outside the lock.
 //
 // Wildcard hosts (`hosts = ["*.foo.com"]`) don't pre-allocate VIPs;
 // they install a pattern binding instead, and a lazy allocation
@@ -344,7 +330,13 @@ func (a *Allocator) RebuildFromPolicy(policy *config.CompiledPolicy) error {
 		return nil
 	}
 	required, patterns := collectRequiredHosts(policy)
+	if err := a.rebuildLocked(required, patterns); err != nil {
+		return err
+	}
+	return a.flush()
+}
 
+func (a *Allocator) rebuildLocked(required map[string][]EndpointHit, patterns []patternBinding) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 
@@ -364,6 +356,7 @@ func (a *Allocator) RebuildFromPolicy(policy *config.CompiledPolicy) error {
 		delete(a.byV6, e.V6)
 		delete(a.used, e.ID)
 		a.free = append(a.free, e.ID)
+		a.markDirtyLocked(e.ID)
 	}
 	// Allocate new exact entries in deterministic hostname order
 	// so persisted IDs match across machines that load the same
@@ -399,8 +392,7 @@ func (a *Allocator) RebuildFromPolicy(policy *config.CompiledPolicy) error {
 			a.endpoints[hostname] = p.Hits
 		}
 	}
-
-	return a.persistLocked()
+	return nil
 }
 
 // matchPatternBindings returns the most specific (longest pattern)
@@ -565,6 +557,7 @@ func (a *Allocator) VIPsFor(hostname string) (netip.Addr, netip.Addr) {
 // only the names it has policy for.
 func (a *Allocator) ServeUDP(c net.Conn, dstIP string) {
 	defer func() { _ = c.Close() }()
+	peer := remoteIP(c)
 	buf := make([]byte, 4096)
 	for {
 		_ = c.SetReadDeadline(time.Now().Add(60 * time.Second))
@@ -572,7 +565,7 @@ func (a *Allocator) ServeUDP(c net.Conn, dstIP string) {
 		if err != nil {
 			return
 		}
-		resp := a.handleWire(buf[:n], dstIP)
+		resp := a.handleWire(buf[:n], dstIP, peer)
 		if resp == nil {
 			continue
 		}
@@ -585,6 +578,7 @@ func (a *Allocator) ServeUDP(c net.Conn, dstIP string) {
 // agent closes (DNS-over-TCP supports pipelining).
 func (a *Allocator) ServeTCP(c net.Conn, dstIP string) {
 	defer func() { _ = c.Close() }()
+	peer := remoteIP(c)
 	hdr := make([]byte, 2)
 	for {
 		_ = c.SetReadDeadline(time.Now().Add(60 * time.Second))
@@ -599,7 +593,7 @@ func (a *Allocator) ServeTCP(c net.Conn, dstIP string) {
 		if _, err := io.ReadFull(c, body); err != nil {
 			return
 		}
-		resp := a.handleWire(body, dstIP)
+		resp := a.handleWire(body, dstIP, peer)
 		if resp == nil {
 			continue
 		}
@@ -616,13 +610,13 @@ func (a *Allocator) ServeTCP(c net.Conn, dstIP string) {
 // bytes — the on-the-wire return value, ready to ship. A nil return
 // means we couldn't even build a SERVFAIL (parse failure of the
 // agent's bytes is the only path) and the caller should drop.
-func (a *Allocator) handleWire(in []byte, dstIP string) []byte {
+func (a *Allocator) handleWire(in []byte, dstIP, peer string) []byte {
 	q := new(dns.Msg)
 	if err := q.Unpack(in); err != nil {
 		log.Printf("dnsvip: parse query: %v", err)
 		return nil
 	}
-	resp := a.handleQuery(q, dstIP)
+	resp := a.handleQuery(q, dstIP, peer)
 	if resp == nil {
 		return nil
 	}
@@ -638,7 +632,7 @@ func (a *Allocator) handleWire(in []byte, dstIP string) []byte {
 // the response datagram ready to send, or nil on parse error. Used by the
 // exit-node UDP DNS listener; callers write the returned bytes directly.
 func (a *Allocator) HandlePacket(in []byte, origDstIP string) []byte {
-	return a.handleWire(in, origDstIP)
+	return a.handleWire(in, origDstIP, "")
 }
 
 // handleQuery is the actual responder. Splits intercepted from
@@ -647,7 +641,7 @@ func (a *Allocator) HandlePacket(in []byte, origDstIP string) []byte {
 // verbatim. A query for a known hostname's "wrong" type (e.g. MX) is
 // answered NOERROR + empty so resolvers don't loop into upstream and
 // learn the real address.
-func (a *Allocator) handleQuery(q *dns.Msg, dstIP string) *dns.Msg {
+func (a *Allocator) handleQuery(q *dns.Msg, dstIP, peer string) *dns.Msg {
 	if len(q.Question) == 0 {
 		return errorResp(q, dns.RcodeFormatError)
 	}
@@ -659,7 +653,7 @@ func (a *Allocator) handleQuery(q *dns.Msg, dstIP string) *dns.Msg {
 		}
 	}
 	if !intercept {
-		return a.forwardUpstream(q, dstIP)
+		return a.forwardUpstream(q, dstIP, peer)
 	}
 	resp := new(dns.Msg)
 	resp.SetReply(q)
@@ -723,12 +717,22 @@ func (a *Allocator) intercepts(hostname string) bool {
 	return a.lazyAllocateForPattern(hostname)
 }
 
-// lazyAllocateForPattern reserves a VIP for hostname under the write
-// lock. Returns true on success, false on pool exhaustion or DB
-// failure (the gateway logs the failure and the agent's DNS query
-// falls through to the upstream resolver — better than handing back a
-// half-built entry).
+// lazyAllocateForPattern reserves a VIP for hostname, then persists
+// it outside a.mu so other readers do not wait on the DB. Returns
+// false on pool exhaustion or when no pattern matches (the agent's
+// DNS query falls through to the upstream resolver). A DB failure is
+// logged and the row stays dirty for the next flush.
 func (a *Allocator) lazyAllocateForPattern(hostname string) bool {
+	if !a.lazyAllocateLocked(hostname) {
+		return false
+	}
+	if err := a.flush(); err != nil {
+		log.Printf("dnsvip: persist lazy %q: %v", hostname, err)
+	}
+	return true
+}
+
+func (a *Allocator) lazyAllocateLocked(hostname string) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	// Re-check under the write lock: a concurrent query might have
@@ -745,11 +749,6 @@ func (a *Allocator) lazyAllocateForPattern(hostname string) bool {
 		return false
 	}
 	a.endpoints[hostname] = binding.Hits
-	if err := a.persistLocked(); err != nil {
-		log.Printf("dnsvip: persist lazy %q: %v", hostname, err)
-		// State is still consistent in memory; persistence will
-		// retry on the next allocation.
-	}
 	return true
 }
 
@@ -786,7 +785,9 @@ func (a *Allocator) lazyAllocateForPattern(hostname string) bool {
 // re-implementing per-type serialisation against an incomplete API
 // surface. Relaying preserves wire fidelity (EDNS, flags, DNSSEC
 // records) and matches operator intent — if the agent's resolv.conf
-// names a specific resolver, that resolver answers TXT lookups.
+// names a specific resolver, that resolver answers TXT lookups. The
+// relay check (SetRelayCheck) runs first on that resolver address; a
+// refused one gets SERVFAIL.
 //
 // The synth path classifies an empty result: a transient resolver
 // failure is SERVFAIL (uncached), a name with no record of the queried
@@ -794,7 +795,7 @@ func (a *Allocator) lazyAllocateForPattern(hostname string) bool {
 // no family is NXDOMAIN — the latter two carrying an SOA so they
 // negative-cache. The relay path collapses any failure to SERVFAIL
 // ("upstream unreachable").
-func (a *Allocator) forwardUpstream(q *dns.Msg, dstIP string) *dns.Msg {
+func (a *Allocator) forwardUpstream(q *dns.Msg, dstIP, peer string) *dns.Msg {
 	if len(q.Question) == 0 {
 		return errorResp(q, dns.RcodeFormatError)
 	}
@@ -807,6 +808,12 @@ func (a *Allocator) forwardUpstream(q *dns.Msg, dstIP string) *dns.Msg {
 	case dns.TypeHTTPS, dns.TypeSVCB:
 		return nodataResponse(q)
 	default:
+		if dstIP != "" && a.relayCheck != nil {
+			if err := a.relayCheck(peer, dstIP); err != nil {
+				log.Printf("dnsvip: relay to %s refused: %v", dstIP, err)
+				return errorResp(q, dns.RcodeServerFailure)
+			}
+		}
 		return relayUpstream(q, dstIP)
 	}
 }
@@ -823,6 +830,9 @@ func nodataResponse(q *dns.Msg) *dns.Msg {
 	r.RecursionAvailable = true
 	return r
 }
+
+// synthTTL is the TTL of every A and AAAA answer synthIPResponse builds.
+const synthTTL = 30
 
 // synthIPResponse resolves the query name via the gateway's host
 // resolver and builds an A or AAAA response. network is "ip4" or
@@ -871,21 +881,28 @@ func synthIPResponse(q *dns.Msg, network string) *dns.Msg {
 	resp := new(dns.Msg)
 	resp.SetReply(q)
 	resp.RecursionAvailable = true
+	var answered []netip.Addr
 	for _, ip := range ips {
 		hdr := dns.RR_Header{
 			Name:   qd.Name,
 			Rrtype: qd.Qtype,
 			Class:  dns.ClassINET,
-			Ttl:    30,
+			Ttl:    synthTTL,
 		}
 		switch qd.Qtype {
 		case dns.TypeA:
 			if ip4 := ip.To4(); ip4 != nil {
 				resp.Answer = append(resp.Answer, &dns.A{Hdr: hdr, A: ip4})
+				if a, ok := netip.AddrFromSlice(ip4); ok {
+					answered = append(answered, a)
+				}
 			}
 		case dns.TypeAAAA:
 			if ip4 := ip.To4(); ip4 == nil {
 				resp.Answer = append(resp.Answer, &dns.AAAA{Hdr: hdr, AAAA: ip})
+				if a, ok := netip.AddrFromSlice(ip.To16()); ok {
+					answered = append(answered, a)
+				}
 			}
 		}
 	}
@@ -894,8 +911,15 @@ func synthIPResponse(q *dns.Msg, network string) *dns.Msg {
 		// NODATA with a synthetic SOA so the negative result caches.
 		return negResponse(q, dns.RcodeSuccess)
 	}
+	// The name-to-address pairs are the gateway's own answer, so they
+	// label later flows to these addresses (see NameCache).
+	Record(name, answered, synthTTL)
 	return resp
 }
+
+// relayUpstreamPort is the resolver port relayUpstream dials. A var so
+// tests can point it at a local server.
+var relayUpstreamPort = "53"
 
 // relayUpstream forwards the query verbatim to the dstIP the agent
 // originally addressed and returns whatever comes back. Used for
@@ -905,12 +929,24 @@ func relayUpstream(q *dns.Msg, dstIP string) *dns.Msg {
 		return errorResp(q, dns.RcodeServerFailure)
 	}
 	c := &dns.Client{Net: "udp", Timeout: 3 * time.Second}
-	in, _, err := c.Exchange(q, net.JoinHostPort(dstIP, "53"))
+	in, _, err := c.Exchange(q, net.JoinHostPort(dstIP, relayUpstreamPort))
 	if err != nil {
 		log.Printf("dnsvip: relay to %s: %v", dstIP, err)
 		return errorResp(q, dns.RcodeServerFailure)
 	}
 	return in
+}
+
+// remoteIP is the source address of a conn, "" when it has none.
+func remoteIP(c net.Conn) string {
+	if c.RemoteAddr() == nil {
+		return ""
+	}
+	host, _, err := net.SplitHostPort(c.RemoteAddr().String())
+	if err != nil {
+		return ""
+	}
+	return host
 }
 
 func errorResp(q *dns.Msg, rcode int) *dns.Msg {

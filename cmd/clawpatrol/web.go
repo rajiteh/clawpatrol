@@ -99,6 +99,9 @@ type webRoute struct {
 	Path    string
 	Auth    authRequirement
 	Handler http.HandlerFunc
+	// Bridge says who in a Kubernetes deployment calls the route, which decides
+	// where it is served when `enrollment_listen` is set.
+	Bridge bridgeUse
 }
 
 type principalKind string
@@ -137,9 +140,14 @@ func (w *webMux) dashboardPasswordPrincipal() principal {
 	return principal{Kind: principalDashboardPassword, Owner: dashboardRootUsername}
 }
 
+// routeAuthIndex maps each path to its auth requirement. Auth is per path, so
+// rows that share a path (one per method) must agree on it.
 func routeAuthIndex(routes []webRoute) map[string]authRequirement {
 	out := make(map[string]authRequirement, len(routes))
 	for _, route := range routes {
+		if prev, ok := out[route.Path]; ok && prev != route.Auth {
+			panic("web route " + route.Path + " has conflicting auth requirements")
+		}
 		out[route.Path] = route.Auth
 	}
 	return out
@@ -212,10 +220,17 @@ func (w *webMux) handler() http.Handler {
 	mux := http.NewServeMux()
 	routes := w.routes()
 	w.routeAuth = routeAuthIndex(routes)
+	registered := map[string]bool{}
 	for _, route := range routes {
 		if route.Method == "" {
 			panic("web route missing method: " + route.Path)
 		}
+		// A handler that serves several methods has one row per method;
+		// the mux dispatches on path only.
+		if registered[route.Path] {
+			continue
+		}
+		registered[route.Path] = true
 		mux.HandleFunc(route.Path, route.Handler)
 	}
 	w.mountCredentialWebhooks(mux)
@@ -231,6 +246,7 @@ func (w *webMux) handler() http.Handler {
 func (w *webMux) routes() []webRoute {
 	return []webRoute{
 		{Method: http.MethodGet, Path: "/info", Auth: authPublic, Handler: w.serveInfo},
+		{Method: http.MethodGet, Path: "/readyz", Auth: authPublic, Handler: w.serveReadyz, Bridge: bridgeProbe},
 		{Method: http.MethodGet, Path: "/ca.crt", Auth: authPublic, Handler: w.serveCA},
 		// /api/whoami + /api/agents are gone — superseded by /api/state.
 		// /api/status stays because DevicePage scopes it with ?profile=.
@@ -271,8 +287,14 @@ func (w *webMux) routes() []webRoute {
 		{Method: http.MethodPost, Path: "/api/onboard/approve", Auth: authDashboardOrTailnetOperator, Handler: w.apiOnboardApprove},
 		{Method: http.MethodGet, Path: "/api/onboard/lookup", Auth: authTailnetOperator, Handler: w.apiOnboardLookup},
 		{Method: http.MethodPost, Path: "/api/onboard/claim", Auth: authPublic, Handler: w.apiOnboardClaim},
-		{Method: http.MethodGet, Path: "/api/env-pushdown", Auth: authSelfAuthenticating, Handler: w.apiEnvPushdown},
+		{Method: http.MethodGet, Path: "/api/env-pushdown", Auth: authSelfAuthenticating, Handler: w.apiEnvPushdown, Bridge: bridgeShared},
 		{Method: http.MethodPost, Path: "/api/peer/tsnet/register", Auth: authSelfAuthenticating, Handler: w.apiPeerTsnetRegister},
+		{Method: http.MethodPost, Path: enrollmentRegisterPath, Auth: authSelfAuthenticating, Handler: w.apiEnrollmentRegister, Bridge: bridgeOnly},
+		// DELETE deregisters; the handler checks the peer API token.
+		{Method: http.MethodDelete, Path: enrollmentRegisterPath, Auth: authSelfAuthenticating, Handler: w.apiEnrollmentRegister, Bridge: bridgeOnly},
+		{Method: http.MethodGet, Path: "/api/enrollment/peers", Auth: authDashboard, Handler: w.apiEnrollmentList},
+		{Method: http.MethodGet, Path: peerHistoryPath, Auth: authDashboard, Handler: w.apiPeerHistory},
+		{Method: http.MethodGet, Path: peerHistoryPath + "/", Auth: authDashboard, Handler: w.apiPeerHistory},
 		// /__login is the auth point itself — it MUST be reachable
 		// without a credential. The handler dispatches on r.Method
 		// (GET renders the form, POST validates + mints a session
@@ -286,6 +308,11 @@ func (w *webMux) routes() []webRoute {
 		// session to clear; the dashboard SPA disables the button for
 		// them rather than calling this endpoint).
 		{Method: http.MethodPost, Path: "/__logout", Auth: authDashboard, Handler: w.apiDashboardLogout},
+		// OIDC login (only when `oidc {}` is set; 404 otherwise). Public
+		// like /__login: they are how a caller gets a session. The
+		// callback binds to the browser through the state cookie.
+		{Method: http.MethodGet, Path: oidcStartPath, Auth: authPublic, Handler: w.serveOIDCStart},
+		{Method: http.MethodGet, Path: oidcCallbackPath, Auth: authPublic, Handler: w.serveOIDCCallback},
 	}
 }
 
@@ -299,9 +326,12 @@ func (w *webMux) routes() []webRoute {
 //     happens downstream in tailnetGate; this gate only decides that
 //     the request is allowed to reach the tailnet check.
 //
-// When no root row exists (fresh install), every protected request is
-// redirected to /__login, which renders the first-run "set password"
-// form. The dashboard cannot serve any management endpoint until a
+// With an `oidc {}` block, the session must come from an OIDC login
+// (see sessionPrincipal) and there is no first-run step.
+//
+// Without it, when no root row exists (fresh install), every protected
+// request is redirected to /__login, which renders the first-run "set
+// password" form. The dashboard cannot serve any management endpoint until a
 // password is set, so credentials / profile state can never be
 // created before there is an operator to protect them. See
 // doc/security-model.md for the full trust statement.
@@ -356,11 +386,17 @@ func (w *webMux) dashboardAuthGate(next http.Handler) http.Handler {
 
 		// First-run gate: until a root row exists, every protected
 		// request redirects to /__login (which renders the "set
-		// password" form). API callers see 401 with a hint.
-		_, rootExists, err := lookupDashboardUser(w.g.db, dashboardRootUsername)
-		if err != nil {
-			http.Error(rw, "dashboard auth lookup failed", http.StatusServiceUnavailable)
-			return
+		// password" form). API callers see 401 with a hint. OIDC
+		// mode has no root password, so it skips this.
+		oidcOn := w.g.cfg.Load().OIDC() != nil
+		rootExists := oidcOn
+		if !oidcOn {
+			var err error
+			_, rootExists, err = lookupDashboardUser(w.g.db, dashboardRootUsername)
+			if err != nil {
+				http.Error(rw, "dashboard auth lookup failed", http.StatusServiceUnavailable)
+				return
+			}
 		}
 		if !rootExists {
 			if path == dashboardLoginPath {
@@ -376,11 +412,13 @@ func (w *webMux) dashboardAuthGate(next http.Handler) http.Handler {
 		}
 
 		// Session-cookie path: look up the cookie's token-hash in
-		// the dashboard_sessions table. Hit → inject the password
+		// the dashboard_sessions table. Hit → inject the session's
 		// principal so tailnetGate downstream short-circuits.
 		if username := w.lookupSessionFromRequest(r); username != "" {
-			next.ServeHTTP(rw, r.WithContext(contextWithPrincipal(r.Context(), w.dashboardPasswordPrincipal())))
-			return
+			if p, ok := w.sessionPrincipal(username, oidcOn); ok {
+				next.ServeHTTP(rw, r.WithContext(contextWithPrincipal(r.Context(), p)))
+				return
+			}
 		}
 
 		// Tailnet allowlist path: defer to tailnetGate so it can
@@ -442,8 +480,9 @@ func safeDashboardLoginNext(next string) string {
 	return next
 }
 
-// apiDashboardLogin serves /__login. Two modes, switched on whether
-// the root row exists:
+// apiDashboardLogin serves /__login. With `oidc {}` set it renders
+// only the SSO button and refuses password POSTs. Otherwise two
+// modes, switched on whether the root row exists:
 //
 //   - first-run (GET): render the "set password" form (two fields).
 //     POST: validate password == confirm, length >= 12, upsert root,
@@ -452,6 +491,14 @@ func safeDashboardLoginNext(next string) string {
 //     POST: bcrypt-verify, mint a session, set cookie, redirect.
 func (w *webMux) apiDashboardLogin(rw http.ResponseWriter, r *http.Request) {
 	next := safeDashboardLoginNext(r.URL.Query().Get("next"))
+	if w.g.cfg.Load().OIDC() != nil {
+		if r.Method == "POST" {
+			renderLoginOIDC(rw, next, "password login is disabled; sign in with SSO", http.StatusForbidden)
+			return
+		}
+		renderLoginOIDC(rw, next, "", http.StatusOK)
+		return
+	}
 	_, rootExists, err := lookupDashboardUser(w.g.db, dashboardRootUsername)
 	if err != nil {
 		http.Error(rw, "dashboard auth lookup failed", http.StatusServiceUnavailable)
@@ -480,7 +527,7 @@ func (w *webMux) apiDashboardLogin(rw http.ResponseWriter, r *http.Request) {
 				return
 			}
 			log.Printf("dashboard auth: root password initialized via /__login first-run flow")
-			if err := w.mintAndSetSessionCookie(rw, dashboardRootUsername); err != nil {
+			if err := w.mintAndSetSessionCookie(rw, dashboardRootUsername, false); err != nil {
 				http.Error(rw, "could not mint session", http.StatusInternalServerError)
 				return
 			}
@@ -496,7 +543,7 @@ func (w *webMux) apiDashboardLogin(rw http.ResponseWriter, r *http.Request) {
 			renderLogin(rw, next, "wrong password", false, http.StatusUnauthorized)
 			return
 		}
-		if err := w.mintAndSetSessionCookie(rw, dashboardRootUsername); err != nil {
+		if err := w.mintAndSetSessionCookie(rw, dashboardRootUsername, false); err != nil {
 			http.Error(rw, "could not mint session", http.StatusInternalServerError)
 			return
 		}
@@ -543,8 +590,9 @@ const dashboardMinPasswordLen = 12
 // username, then writes the raw token to the cp_session cookie. The
 // cookie's Max-Age matches the configured TTL — same window the
 // server-side row enforces — so the browser stops sending it the
-// moment the server stops accepting it.
-func (w *webMux) mintAndSetSessionCookie(rw http.ResponseWriter, username string) error {
+// moment the server stops accepting it. secure sets the cookie's
+// Secure attribute; OIDC logins set it when public_url is https.
+func (w *webMux) mintAndSetSessionCookie(rw http.ResponseWriter, username string, secure bool) error {
 	ttl := w.dashboardSessionTTL()
 	token, err := createDashboardSession(w.g.db, username, ttl)
 	if err != nil {
@@ -556,6 +604,7 @@ func (w *webMux) mintAndSetSessionCookie(rw http.ResponseWriter, username string
 		Value:    token,
 		Path:     "/",
 		HttpOnly: true,
+		Secure:   secure,
 		SameSite: http.SameSiteLaxMode,
 		MaxAge:   int(ttl.Seconds()),
 	})
@@ -565,11 +614,16 @@ func (w *webMux) mintAndSetSessionCookie(rw http.ResponseWriter, username string
 func renderLogin(rw http.ResponseWriter, next, errMsg string, firstRun bool, status int) {
 	rw.Header().Set("Content-Type", "text/html; charset=utf-8")
 	rw.WriteHeader(status)
-	_ = loginTpl.Execute(rw, struct {
-		Next     string
-		Error    string
-		FirstRun bool
-	}{next, errMsg, firstRun})
+	_ = loginTpl.Execute(rw, loginView{Next: next, Error: errMsg, FirstRun: firstRun})
+}
+
+// loginView is the data for dashboard/login.html.
+type loginView struct {
+	Next     string
+	Error    string
+	FirstRun bool
+	// OIDC renders the SSO button in place of the password form.
+	OIDC bool
 }
 
 // tailnetGate runs downstream of dashboardAuthGate. Three jobs:
@@ -647,7 +701,7 @@ func (w *webMux) tailnetGate(next http.Handler) http.Handler {
 		// the principalFromContext check above.
 		if needsOperatorGate(w.authRequirementForPath(r.URL.Path)) {
 			if !config.MatchDashboardOperator(login, w.g.cfg.Load().Operators()) {
-				http.Error(rw, "operator routes require a dashboard password session or a tailnet login matching the operators allowlist", http.StatusForbidden)
+				http.Error(rw, "operator routes require a dashboard session or a tailnet login matching the operators allowlist", http.StatusForbidden)
 				return
 			}
 		}
@@ -753,9 +807,15 @@ func (w *webMux) apiEnvPushdown(rw http.ResponseWriter, r *http.Request) {
 	credSeen := map[string]bool{}
 	// Endpoints in this profile, plus the credentials they bind.
 	// Credentials are emitted first (so credential-shaped
-	// placeholders win on duplicate names), endpoints second.
-	for _, ep := range prof.Endpoints {
-		for _, ent := range ep.Credentials {
+	// placeholders win on duplicate names), endpoints second. Sorted
+	// so the first credential wins a name clash on every call.
+	epNames := make([]string, 0, len(prof.Endpoints))
+	for name := range prof.Endpoints {
+		epNames = append(epNames, name)
+	}
+	sort.Strings(epNames)
+	for _, name := range epNames {
+		for _, ent := range profileEndpointEntities(prof, name) {
 			if ent == nil || ent.Symbol == nil || credSeen[ent.Symbol.Name] {
 				continue
 			}
@@ -764,7 +824,7 @@ func (w *webMux) apiEnvPushdown(rw http.ResponseWriter, r *http.Request) {
 			if !ok {
 				continue
 			}
-			for _, ev := range provider.EnvVars() {
+			for _, ev := range withProfilePlaceholder(prof, ent, provider.EnvVars()) {
 				add(ev.Name, ev.Value, ev.Description, ent.Plugin.Type)
 			}
 		}
@@ -1093,8 +1153,9 @@ func (w *webMux) selectedProfileForRequest(r *http.Request) (key, label string) 
 //
 // Source of truth is the principal injected by dashboardAuthGate /
 // tailnetGate. For password sessions the principal carries
-// {Kind: dashboard_password, Owner: "root"}; for tailnet allowlist
-// hits it carries {Kind: tailnet, Owner: <login>, Device, Host}. We
+// {Kind: dashboard_password, Owner: "root"}; for OIDC sessions
+// {Kind: oidc, Owner: <identity>}; for tailnet allowlist hits it
+// carries {Kind: tailnet, Owner: <login>, Device, Host}. We
 // fall back to the bare whois lookup only when no principal is on
 // the context (e.g. on a route the gate let through without one,
 // which shouldn't happen for authDashboard but stays defensive).
@@ -1119,6 +1180,8 @@ func (w *webMux) whoamiData(r *http.Request) map[string]string {
 			out["auth_method"] = "password"
 		case principalTailnet:
 			out["auth_method"] = "tailscale"
+		case principalOIDC:
+			out["auth_method"] = "oidc"
 		}
 		return out
 	}
@@ -1169,6 +1232,7 @@ func (w *webMux) apiState(rw http.ResponseWriter, r *http.Request) {
 		"whoami":                  w.whoamiData(r),
 		"integrations":            w.statusList(r),
 		"agents":                  w.agentsList(),
+		"enrolled_peers":          w.enrolledPeersForState(),
 		"update":                  currentUpdateBanner.Load(),
 		"config_file":             filepath.Base(w.g.cfgPath),
 		"dashboard_config_writes": w.g.cfg.Load().DashboardConfigWrites(),
@@ -1189,6 +1253,18 @@ func (w *webMux) apiState(rw http.ResponseWriter, r *http.Request) {
 	w.stateCacheMu.Unlock()
 
 	serveState(rw, r, body, tag)
+}
+
+// enrolledPeersForState returns the enrolled-peer views bundled into
+// /api/state for the dashboard. Errors (and the no-enrollment case)
+// degrade to an empty slice so a DB hiccup never blanks the whole
+// dashboard, and the JSON is always [] rather than null.
+func (w *webMux) enrolledPeersForState() []enrolledPeerView {
+	views, err := w.g.listEnrolledPeerViews()
+	if err != nil || views == nil {
+		return []enrolledPeerView{}
+	}
+	return views
 }
 
 const stateCacheTTL = 1 * time.Second
@@ -1276,6 +1352,18 @@ func (w *webMux) apiCredentialsSet(rw http.ResponseWriter, r *http.Request) {
 	sp, ok := ent.Body.(config.SecretSlotsProvider)
 	if !ok {
 		http.Error(rw, "credential is OAuth-flow, use /api/oauth/start", 400)
+		return
+	}
+	if secret := w.g.k8sSecrets.SecretName(body.ID); secret != "" {
+		http.Error(rw, "credential reads Kubernetes Secret "+secret+"; change the Secret instead", http.StatusConflict)
+		return
+	}
+	// The broker supplies a brokered credential's value for each pod, and
+	// the request path never reads the store for it. A stored value would
+	// be unused, so refuse it. The dashboard hides the form; this guards
+	// direct API calls.
+	if bs, ok := w.g.brokers.Status(policy, body.ID); ok {
+		http.Error(rw, brokeredStoreError(bs.Ref), http.StatusConflict)
 		return
 	}
 	defer w.lockCredentialSave(body.ID)()
@@ -1441,16 +1529,39 @@ func (w *webMux) apiCredentialsClear(rw http.ResponseWriter, r *http.Request) {
 		http.Error(rw, "unknown credential: "+body.ID, 404)
 		return
 	}
+	// A brokered credential has no stored value to clear (see apiCredentialsSet).
+	if bs, ok := w.g.brokers.Status(w.g.policy.Load(), body.ID); ok {
+		http.Error(rw, brokeredStoreError(bs.Ref), http.StatusConflict)
+		return
+	}
 	defer w.lockCredentialSave(body.ID)()
 	if err := clearCredentialSecrets(w.g.db, body.ID); err != nil {
 		http.Error(rw, err.Error(), 500)
 		return
 	}
-	if err := clearCredentialVerification(w.g.db, body.ID); err != nil {
-		log.Printf("credentials: clear verification for %s: %v", body.ID, err)
+	// A credential that reads a Kubernetes Secret keeps the verdict for
+	// that value; only the unused stored value goes.
+	if !w.g.k8sSecrets.Has(body.ID) {
+		if err := clearCredentialVerification(w.g.db, body.ID); err != nil {
+			log.Printf("credentials: clear verification for %s: %v", body.ID, err)
+		}
 	}
 	w.bustStateCache()
 	writeJSON(rw, map[string]any{"ok": true})
+}
+
+// serveReadyz is the readiness probe. It fails until every Kubernetes
+// Secret that a credential references has a first result. The body does
+// not name Secrets; the gateway log does.
+func (w *webMux) serveReadyz(rw http.ResponseWriter, _ *http.Request) {
+	rw.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	rw.Header().Set("Cache-Control", "no-store")
+	if ok, pending := w.g.k8sSecrets.Ready(); !ok {
+		rw.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = fmt.Fprintf(rw, "waiting for %d Kubernetes Secrets\n", len(pending))
+		return
+	}
+	_, _ = io.WriteString(rw, "ok\n")
 }
 
 // lookupOAuthFlow finds the OAuth flow for a credential bare name in
@@ -1990,7 +2101,9 @@ func (w *webMux) loadAction(actionID string) (*Event, error) {
 	e.Approver = approver.String
 	e.ApproverType = approverType.String
 	e.ApproverBy = approverBy.String
-	return &e, nil
+	evs := []Event{e}
+	attachEventPeers(w.g.db, evs)
+	return &evs[0], nil
 }
 
 func (w *webMux) apiActionByID(
@@ -2032,6 +2145,15 @@ func (w *webMux) writeActionFixture(rw http.ResponseWriter, ev *Event) {
 	policy := w.g.Policy()
 	if policy == nil {
 		http.Error(rw, "policy not loaded", http.StatusServiceUnavailable)
+		return
+	}
+	if ev.Family == config.NetFamily {
+		fx, err := exportNetFixture(policy, ev)
+		if err != nil {
+			http.Error(rw, err.Error(), http.StatusBadRequest)
+			return
+		}
+		writeFixtureJSON(rw, ev, fx)
 		return
 	}
 	if ev.Endpoint == "" {
@@ -2102,12 +2224,67 @@ func (w *webMux) writeActionFixture(rw http.ResponseWriter, ev *Event) {
 		http.Error(rw, fmt.Sprintf("endpoint family %q is not yet exportable", ep.Family), http.StatusNotImplemented)
 		return
 	}
+	writeFixtureJSON(rw, ev, fx)
+}
 
+func writeFixtureJSON(rw http.ResponseWriter, ev *Event, fx *Fixture) {
 	rw.Header().Set("Content-Type", "application/json")
 	rw.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s.json"`, ev.ID))
 	enc := json.NewEncoder(rw)
 	enc.SetIndent("", "  ")
 	_ = enc.Encode(fx)
+}
+
+// exportNetFixture builds a `net` fixture from a relayed flow event.
+// The flow fields come from the event's facets; a default deny has no
+// rule and no endpoint.
+func exportNetFixture(policy *config.CompiledPolicy, ev *Event) (*Fixture, error) {
+	if ev.Action != "allow" && ev.Action != "deny" {
+		return nil, fmt.Errorf("net action %q is not exportable as a fixture", ev.Action)
+	}
+	if ev.Rule == "" && ev.Action == "allow" {
+		return nil, fmt.Errorf("net allow without a rule is not exportable as a fixture")
+	}
+	if ev.Rule != "" && !strings.HasPrefix(ev.Reason, fmt.Sprintf("net rule %q", ev.Rule)) {
+		return nil, fmt.Errorf("net action was not decided by rule %q (the dial failed); cannot export as fixture", ev.Rule)
+	}
+	str := func(k string) string { s, _ := ev.Facets[k].(string); return s }
+	n := &NetAction{Proto: str("proto"), DstIP: str("dst_ip"), DstHost: str("dst_host")}
+	switch p := ev.Facets["dst_port"].(type) {
+	case int:
+		n.DstPort = p
+	case float64:
+		n.DstPort = int(p)
+	}
+	switch hs := ev.Facets["dst_hosts"].(type) {
+	case []string:
+		n.DstHosts = hs
+	case []any:
+		for _, h := range hs {
+			if s, ok := h.(string); ok {
+				n.DstHosts = append(n.DstHosts, s)
+			}
+		}
+	}
+	if _, err := n.Flow(); err != nil {
+		return nil, fmt.Errorf("net action has no complete flow recorded: %w", err)
+	}
+	profile := str("profile")
+	if policy.DeclaresProfiles() {
+		if _, ok := policy.Profiles[profile]; !ok {
+			return nil, fmt.Errorf("net action: peer profile %q is not in the policy; cannot export", profile)
+		}
+	} else {
+		profile = ""
+	}
+	m := Match{Verdict: ev.Action, Rule: ev.Rule, Reason: ev.Reason}
+	if ev.Rule != "" {
+		m.Reason = strings.TrimPrefix(strings.TrimPrefix(ev.Reason, fmt.Sprintf("net rule %q", ev.Rule)), ": ")
+	}
+	if ev.Endpoint != "" {
+		m.Endpoint = config.NetFamily + "." + ev.Endpoint
+	}
+	return &Fixture{Match: m, Action: Action{PeerIP: ev.AgentIP, Profile: profile, Net: n}}, nil
 }
 
 func validateHTTPFixtureBodyCapture(ev *Event) error {
@@ -2692,6 +2869,10 @@ type Event struct {
 	Frame     string `json:"frame,omitempty"`
 	Direction string `json:"direction,omitempty"`
 
+	// Peer is the enrollment identity of the peer on AgentIP, nil for
+	// peers that did not enroll. See peer_audit.go.
+	Peer *EventPeer `json:"peer,omitempty"`
+
 	// Family identifies which protocol-family facet emitted this
 	// event ("http", "sql", "k8s", or a future plugin's name).
 	// Persisted as a dedicated column on actions so analytics can
@@ -2713,6 +2894,11 @@ type Event struct {
 	Endpoint string `json:"endpoint,omitempty"`
 	Rule     string `json:"rule,omitempty"`
 
+	// DstHost is the name a `net` rule matched a relayed flow against:
+	// the TLS SNI, or the newest name the gateway's DNS answered for the
+	// destination address. Persisted inside Facets.
+	DstHost string `json:"dst_host,omitempty"`
+
 	// Credential is the bare name of the credential the dispatch site
 	// resolved for this request (what it set on
 	// match.Request.Credential before matching), "" when none was
@@ -2720,6 +2906,14 @@ type Event struct {
 	// so a replay reaches the same credential-pinned rules the gateway
 	// evaluated.
 	Credential string `json:"credential,omitempty"`
+
+	// CredentialSource is "broker" when a broker supplied the injected
+	// values. BrokerUser and BrokerRunID are the grant's subject and
+	// audit_id. BrokerCached reports a grant served from the cache.
+	CredentialSource string `json:"credential_source,omitempty"`
+	BrokerUser       string `json:"broker_user,omitempty"`
+	BrokerRunID      string `json:"broker_run_id,omitempty"`
+	BrokerCached     bool   `json:"broker_cached,omitempty"`
 }
 
 // eventPacket carries an event plus its marshaled JSON bytes. drain()
@@ -2757,6 +2951,12 @@ type Sink struct {
 	// subscribers. Gateway shutdown waits on this before db.Close so
 	// in-flight events aren't dropped at WAL teardown.
 	done chan struct{}
+
+	// peerLookup stamps Event.Peer in drain. Set once after the gateway
+	// is built; see SetPeerLookup.
+	peerLookup atomic.Pointer[func(ip string, ts time.Time) *EventPeer]
+	// audit exports persisted events (gateway.audit_log); nil when off.
+	audit atomic.Pointer[auditLog]
 }
 
 func NewSink(db *sql.DB, buf int) (*Sink, error) {
@@ -2869,6 +3069,7 @@ func readTailEvents(db *sql.DB, n int) ([]Event, error) {
 	for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
 		out[i], out[j] = out[j], out[i]
 	}
+	attachEventPeers(db, out)
 	return out, nil
 }
 
@@ -2898,6 +3099,20 @@ func (s *Sink) Emit(e Event) {
 
 func (s *Sink) Drops() uint64 { return s.drops.Load() }
 
+// SetAudit installs the audit log exporter. Close closes it.
+func (s *Sink) SetAudit(a *auditLog) {
+	if s != nil {
+		s.audit.Store(a)
+	}
+}
+
+// SetPeerLookup installs the resolver that stamps Event.Peer.
+func (s *Sink) SetPeerLookup(fn func(ip string, ts time.Time) *EventPeer) {
+	if s != nil {
+		s.peerLookup.Store(&fn)
+	}
+}
+
 // Close stops the sink from accepting new events and waits for the
 // drain goroutine to persist anything already buffered, capped by
 // ctx so a wedged DB write cannot block gateway shutdown. Idempotent
@@ -2918,7 +3133,8 @@ func (s *Sink) Close(ctx context.Context) error {
 	})
 	select {
 	case <-s.done:
-		return nil
+		// The audit log goes last: drain has queued every event.
+		return s.audit.Load().Close(ctx)
 	case <-ctx.Done():
 		return ctx.Err()
 	}
@@ -2932,6 +3148,9 @@ func (s *Sink) drain() {
 		// double-count requests in the request-history view and bloat
 		// the table for long-poll / WS sessions.
 		persist := e.Phase == "" || e.Phase == "end"
+		if fn := s.peerLookup.Load(); fn != nil && e.Peer == nil && e.AgentIP != "" {
+			e.Peer = (*fn)(e.AgentIP, e.Ts)
+		}
 		if persist && e.ID == "" {
 			// Some connection-oriented endpoint runtimes emit a single terminal
 			// event instead of the HTTP start/end pair. Give those events a
@@ -2959,8 +3178,9 @@ func (s *Sink) drain() {
 				  req_body, resp_body, req_body_state, resp_body_state, req_transformed,
 				  req_headers, resp_headers, extra,
 				  endpoint, rule, credential,
-				  approver, approver_type, approver_by)
-				VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+				  approver, approver_type, approver_by,
+				  peer_session, peer_subject, peer_name)
+				VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 			`, e.ID, e.Ts.UnixNano(), e.Mode, e.Family, e.AgentIP,
 				e.Host, e.Method, e.Path, e.Status,
 				e.In, e.Out, e.Ms, e.Action, e.Reason,
@@ -2969,7 +3189,11 @@ func (s *Sink) drain() {
 				string(rqhJSON), string(rshJSON),
 				string(extraJSON),
 				e.Endpoint, e.Rule, e.Credential,
-				e.Approver, e.ApproverType, e.ApproverBy)
+				e.Approver, e.ApproverType, e.ApproverBy,
+				peerSessionCol(e.Peer), peerSubjectCol(e.Peer), peerNameCol(e.Peer))
+		}
+		if persist {
+			s.audit.Load().request(e)
 		}
 
 		// Marshal once per event regardless of subscriber count. Old

@@ -10,11 +10,20 @@ import { HITLBar } from "./components/HITLBar";
 import { LiveRequests } from "./components/LiveRequests";
 import { Main } from "./components/Main";
 import { OnboardPage } from "./components/OnboardPage";
+import { PeerHistoryPage } from "./components/PeerHistoryPage";
+import { PeerPage } from "./components/PeerPage";
 import { PageTitle } from "./components/PageTitle";
 import { PluginsPage } from "./components/PluginsPage";
 import { RequestDetailPage } from "./components/RequestDetailPage";
 import { SettingsPage } from "./components/SettingsPage";
-import { getState, type Agent, type Integration, type UpdateBanner, type Whoami } from "./lib/api";
+import {
+  getState,
+  type Agent,
+  type EnrolledPeer,
+  type Integration,
+  type UpdateBanner,
+  type Whoami,
+} from "./lib/api";
 
 type Route =
   | { name: "main" }
@@ -23,6 +32,8 @@ type Route =
   | { name: "analytics"; ip?: string }
   | { name: "onboard"; code: string }
   | { name: "request"; id: string }
+  | { name: "peers" }
+  | { name: "peer"; subject: string }
   | { name: "settings" }
   | { name: "plugins" }
   | { name: "account" };
@@ -38,6 +49,9 @@ function parseRoute(): Route {
     };
   const r = h.match(/^#\/request\/([^/]+)$/);
   if (r) return { name: "request", id: decodeURIComponent(r[1]) };
+  if (h === "#/peers") return { name: "peers" };
+  const ps = h.match(/^#\/peer\/([^/]+)$/);
+  if (ps) return { name: "peer", subject: decodeURIComponent(ps[1]) };
   if (h === "#/settings") return { name: "settings" };
   if (h === "#/plugins") return { name: "plugins" };
   if (h === "#/devices") return { name: "devices" };
@@ -56,6 +70,7 @@ function parseRoute(): Route {
 export default function App() {
   const [integrations, setIntegrations] = useState<Integration[]>([]);
   const [agents, setAgents] = useState<Agent[]>([]);
+  const [enrolledPeers, setEnrolledPeers] = useState<EnrolledPeer[]>([]);
   const [whoami, setWhoami] = useState<Whoami | null>(null);
   const [update, setUpdate] = useState<UpdateBanner | null>(null);
   const [configFile, setConfigFile] = useState<string>("gateway.hcl");
@@ -76,6 +91,7 @@ export default function App() {
       const s = await getState();
       setIntegrations(s.integrations || []);
       setAgents(s.agents || []);
+      setEnrolledPeers(s.enrolled_peers || []);
       setWhoami(s.whoami);
       setUpdate(s.update ?? null);
       if (s.config_file) setConfigFile(s.config_file);
@@ -121,6 +137,10 @@ export default function App() {
         <AnalyticsPage ip={route.ip} agents={agents} />
       ) : route.name === "request" ? (
         <RequestDetailPage id={route.id} agents={agents} />
+      ) : route.name === "peers" ? (
+        <PeerHistoryPage />
+      ) : route.name === "peer" ? (
+        <PeerPage subject={route.subject} />
       ) : route.name === "onboard" ? (
         <OnboardPage code={route.code} />
       ) : route.name === "settings" ? (
@@ -137,6 +157,7 @@ export default function App() {
         <DevicePage
           ip={route.ip}
           agents={agents}
+          enrolledPeers={enrolledPeers}
           integrations={integrations}
           configFile={configFile}
           onBack={() => navigate("")}

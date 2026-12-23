@@ -3,9 +3,11 @@ package config
 import (
 	"fmt"
 	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -109,7 +111,7 @@ type Gateway struct {
 	Settings *GatewaySettings `hcl:"gateway,block"`
 
 	// Defaults holds the optional `defaults { ... }` block with the
-	// policy defaults (unknown_host, unknown_peer, relay_*, llm_*, human_*). nil when the
+	// policy defaults (unknown_host, unknown_peer, relay_*, flow_name_ttl, llm_*, human_*). nil when the
 	// block is absent — every field has a built-in default.
 	Defaults *Defaults `hcl:"defaults,block"`
 
@@ -143,6 +145,25 @@ type GatewaySettings struct {
 	// served on the WG netstack / tsnet stack at this port).
 	DashboardListen string `hcl:"dashboard_listen,optional"`
 
+	// DashboardDenyEnrolledPeers stops the gateway from serving the
+	// dashboard inside the WireGuard tunnel to enrolled workload peers.
+	// Their connections to the dashboard port go to the normal relay
+	// path, like any other port. Durable devices (`clawpatrol join`)
+	// still get the dashboard. A config reload applies it. Default
+	// false: every peer gets it.
+	DashboardDenyEnrolledPeers bool `hcl:"dashboard_deny_enrolled_peers,optional"`
+
+	// EnrollmentListen is the bind address for a second HTTP server
+	// that serves only the requests a `clawpatrol bridge` sends
+	// (register, deregister and env pushdown) and `GET /readyz` for the
+	// readiness probe. Every other path returns 404. When set, workloads register only here: the dashboard returns
+	// 404 for the register path, and `dashboard_listen` may be
+	// loopback-only. Env pushdown is not enrollment-specific, so it
+	// stays on the dashboard for joined devices. Default unset:
+	// workloads register on `dashboard_listen`. Changing it requires a
+	// restart.
+	EnrollmentListen string `hcl:"enrollment_listen,optional"`
+
 	// DashboardHosts are additional Host header values the dashboard
 	// answers for, beyond the ones the gateway derives from itself: any
 	// IP literal, localhost, public_url's host, dashboard_listen's
@@ -171,10 +192,27 @@ type GatewaySettings struct {
 	// a plugin persists to disk under it). Defaults to ${HOME}/.clawpatrol.
 	StateDir string `hcl:"state_dir,optional"`
 
+	// CACertFile is a PEM file with the MITM CA certificate. When set
+	// with ca_key_file, the gateway loads its CA from these files on
+	// every boot instead of the CA it mints into clawpatrol.db. The
+	// file must hold exactly one CA certificate with certSign key
+	// usage. Changing it requires a restart.
+	CACertFile string `hcl:"ca_cert_file,optional"`
+
+	// CAKeyFile is a PEM file with the unencrypted private key for
+	// ca_cert_file, in PKCS#1, PKCS#8 or SEC1 form (the formats
+	// cert-manager writes). Set both files or neither. The key never
+	// enters the database. Changing it requires a restart.
+	CAKeyFile string `hcl:"ca_key_file,optional"`
+
 	// DashboardSessionTTL is how long a dashboard login session stays
 	// valid after the operator types the password. time.ParseDuration
 	// format ("24h", "30m"). Default 24h.
 	DashboardSessionTTL string `hcl:"dashboard_session_ttl,optional"`
+
+	// OIDC, if present, replaces the dashboard root password with an
+	// OpenID Connect login. Requires public_url.
+	OIDC *OIDCBlock `hcl:"oidc,block"`
 
 	// DashboardConfigWrites allows authenticated dashboard users to
 	// append generated config snippets to the gateway HCL. Default
@@ -237,6 +275,11 @@ type GatewaySettings struct {
 	// are emitted and there is no added per-request overhead.
 	GenAITelemetry *GenAITelemetryBlock `hcl:"genai_telemetry,block"`
 
+	// AuditLog, if present, writes persisted request events and
+	// enrolled peer session starts and ends as JSON lines to a file or
+	// stdout. See AuditLogBlock.
+	AuditLog *AuditLogBlock `hcl:"audit_log,block"`
+
 	// WireGuard, if present, enables the embedded userspace WireGuard
 	// server. Required block when running WG-mode deployments.
 	WireGuard *WireGuardBlock `hcl:"wireguard,block"`
@@ -245,6 +288,30 @@ type GatewaySettings struct {
 	// Tailscale control plane (OAuth key minting, exit-node routing).
 	// Both transports may be enabled simultaneously.
 	Tailscale *TailscaleBlock `hcl:"tailscale,block"`
+
+	// Secrets sets options for the secret sources that credential
+	// `secret` blocks read. Optional: every field has a default.
+	Secrets *SecretsBlock `hcl:"secrets,block"`
+}
+
+// SecretsBlock is the body of the `secrets { ... }` sub-block inside
+// `gateway { ... }`.
+type SecretsBlock struct {
+	// Kubernetes sets options for credentials that have a
+	// `secret "kubernetes"` block.
+	Kubernetes *KubernetesSecretsBlock `hcl:"kubernetes,block"`
+}
+
+// KubernetesSecretsDefaultRefresh is the default interval between two
+// reads of the referenced Kubernetes Secrets.
+const KubernetesSecretsDefaultRefresh = 30 * time.Second
+
+// KubernetesSecretsBlock is the body of `secrets { kubernetes { ... } }`.
+type KubernetesSecretsBlock struct {
+	// RefreshInterval is the time between two reads of each Secret that
+	// a credential references. time.ParseDuration format. Default 30s.
+	// Minimum 1s.
+	RefreshInterval string `hcl:"refresh_interval,optional"`
 }
 
 // GenAITelemetryBlock is the body of the `genai_telemetry { ... }`
@@ -265,6 +332,17 @@ type GenAITelemetryBlock struct {
 	IncludeMessageContent bool `hcl:"include_message_content,optional"`
 }
 
+const (
+	// WireGuardDefaultMTU is the inner MTU in bytes when no override is set.
+	WireGuardDefaultMTU = 1420
+	// WireGuardMinMTU is the lowest inner MTU. The tunnel carries IPv6, which
+	// needs 1280.
+	WireGuardMinMTU = 1280
+	// WireGuardMaxMTU is the highest inner MTU. It fits a maximum-length IPv4
+	// datagram after 20 bytes of IP, 8 of UDP, and 32 of WireGuard overhead.
+	WireGuardMaxMTU = 65535 - 20 - 8 - 32
+)
+
 // WireGuardBlock is the body of the `wireguard { ... }` sub-block
 // inside `gateway { ... }`. Presence of the block enables the WG
 // transport.
@@ -276,6 +354,11 @@ type WireGuardBlock struct {
 	// ListenPort is the UDP port the gateway binds for WG peers.
 	// Default 51820.
 	ListenPort int `hcl:"listen_port,optional"`
+
+	// MTU is the inner packet size in bytes for the gateway WireGuard TUN
+	// and enrolled bridges. Default 1420. Changes take effect on gateway
+	// restart. `clawpatrol run` and the macOS client always use 1420.
+	MTU *int `hcl:"mtu,optional"`
 
 	// HostLoopbackPort is the TCP port the gateway binds on
 	// 127.0.0.1 for host-local clients (single-host deployments where
@@ -430,6 +513,13 @@ type Defaults struct {
 	// HumanOnTimeout is the default outcome when a human approver
 	// does not answer before timeout. "deny" or "allow".
 	HumanOnTimeout string `hcl:"human_on_timeout,optional"`
+
+	// FlowNameTTL is how long a host name learned from a gateway DNS
+	// answer stays attached to its address after the answer TTL ends.
+	// `net` rules match host entries against these names. Duration
+	// format, for example "10m" (the default). "0s" keeps a name only
+	// for the answer TTL.
+	FlowNameTTL string `hcl:"flow_name_ttl,optional"`
 }
 
 // IsWireGuardEnabled reports whether the operator declared a
@@ -444,6 +534,14 @@ func (g *Gateway) IsWireGuardEnabled() bool {
 // `tailscale { ... }` sub-block.
 func (g *Gateway) IsTailscaleEnabled() bool {
 	return g != nil && g.Settings != nil && g.Settings.Tailscale != nil
+}
+
+// IsEnrollmentEnabled reports whether workload self-enrollment is
+// configured. Presence of at least one `enrollment "<type>" "<name>"`
+// block (routed through the config-plugin registry into
+// Policy.Enrollments) enables it.
+func (g *Gateway) IsEnrollmentEnabled() bool {
+	return g != nil && g.Policy != nil && len(g.Policy.Enrollments) > 0
 }
 
 // settings returns g.Settings, or a zero-value pointer when nil so
@@ -476,6 +574,16 @@ func (g *Gateway) SetPublicURL(s string) {
 // address, or empty string when unset.
 func (g *Gateway) DashboardListen() string { return g.settings().DashboardListen }
 
+// DashboardDenyEnrolledPeers reports whether enrolled workload peers
+// are refused the in-tunnel dashboard.
+func (g *Gateway) DashboardDenyEnrolledPeers() bool {
+	return g != nil && g.Settings != nil && g.Settings.DashboardDenyEnrolledPeers
+}
+
+// EnrollmentListen returns the enrollment-only HTTP bind address, or
+// empty string when unset.
+func (g *Gateway) EnrollmentListen() string { return g.settings().EnrollmentListen }
+
 // DashboardHosts returns the operator-declared extra Host values the
 // dashboard answers for.
 func (g *Gateway) DashboardHosts() []string { return g.settings().DashboardHosts }
@@ -488,6 +596,12 @@ func (g *Gateway) DashboardConfigWrites() bool {
 
 // StateDir returns the configured state directory, or empty string.
 func (g *Gateway) StateDir() string { return g.settings().StateDir }
+
+// CAFiles returns the configured MITM CA cert and key paths, or empty.
+func (g *Gateway) CAFiles() (certFile, keyFile string) {
+	s := g.settings()
+	return s.CACertFile, s.CAKeyFile
+}
 
 // ResolvedStateDir returns the effective state directory: the
 // configured state_dir, or ${HOME}/.clawpatrol when unset. This is the
@@ -523,6 +637,20 @@ func (g *Gateway) DashboardSessionTTL() string { return g.settings().DashboardSe
 
 // Resolver returns the explicit DNS resolver address, or empty.
 func (g *Gateway) Resolver() string { return g.settings().Resolver }
+
+// KubernetesSecretsRefresh returns the interval between two reads of the
+// Kubernetes Secrets that credentials reference.
+func (g *Gateway) KubernetesSecretsRefresh() time.Duration {
+	s := g.settings().Secrets
+	if s == nil || s.Kubernetes == nil || s.Kubernetes.RefreshInterval == "" {
+		return KubernetesSecretsDefaultRefresh
+	}
+	d, err := time.ParseDuration(s.Kubernetes.RefreshInterval)
+	if err != nil || d < time.Second {
+		return KubernetesSecretsDefaultRefresh
+	}
+	return d
+}
 
 // LogPath returns the configured log file path, or empty.
 func (g *Gateway) LogPath() string { return g.settings().LogPath }
@@ -574,6 +702,7 @@ type JoinConfig struct {
 	WGInterface       string
 	WGEndpoint        string
 	WGListenPort      int
+	WGMTU             int
 	WGServerPub       string
 	WGSubnetCIDR      string
 	TailscaleEnabled  bool
@@ -606,6 +735,10 @@ func (g *Gateway) Join() JoinConfig {
 		jc.WGInterface = w.Interface
 		jc.WGEndpoint = w.Endpoint
 		jc.WGListenPort = w.ListenPort
+		jc.WGMTU = WireGuardDefaultMTU
+		if w.MTU != nil {
+			jc.WGMTU = *w.MTU
+		}
 		jc.WGServerPub = w.ServerPub
 		jc.WGSubnetCIDR = w.SubnetCIDR
 	}
@@ -622,6 +755,8 @@ type Policy struct {
 	Endpoints   map[string]*Entity
 	Rules       map[string]*Entity
 	Tunnels     map[string]*Entity
+	Enrollments map[string]*Entity
+	Brokers     map[string]*Entity
 
 	Profiles map[string]*Profile
 
@@ -656,6 +791,9 @@ type FrameworkAttrs struct {
 	Refs     map[string]string
 	RefLists map[string][]string
 	Strings  map[string]string
+	// Secret is the credential's `secret "<source>" { ... }` block, or
+	// nil when the block is absent. Only credentials carry it.
+	Secret *CredentialSecretRef
 }
 
 // Ref returns the resolved reference for the named framework attr,
@@ -1043,6 +1181,8 @@ func loadFiles(files []*hcl.File, configDir string, diags hcl.Diagnostics) (*Gat
 		Endpoints:   make(map[string]*Entity),
 		Rules:       make(map[string]*Entity),
 		Tunnels:     make(map[string]*Entity),
+		Enrollments: make(map[string]*Entity),
+		Brokers:     make(map[string]*Entity),
 		Profiles:    make(map[string]*Profile),
 	}
 
@@ -1076,6 +1216,10 @@ func loadFiles(files []*hcl.File, configDir string, diags hcl.Diagnostics) (*Gat
 	resolveDiags := decodePolicyBlocks(gw.Policy, table, evalCtx, configDir)
 	diags = append(diags, resolveDiags...)
 	diags = append(diags, validateHITLAsyncConfig(gw)...)
+	// Cross-block precondition: workload enrollment provisions WireGuard
+	// peers, so it requires a wireguard data-plane block. Mirrors how
+	// #753 runs validateOIDCEnrollmentsForGateway after the policy decode.
+	diags = append(diags, validateEnrollmentGateway(gw)...)
 
 	// Post-decode pass: substitute `<<file:NAME>>` markers in plugin
 	// body fields that opted in via FileIncludable. Runs after Build
@@ -1148,6 +1292,14 @@ func validateOperational(gw *Gateway) hcl.Diagnostics {
 		return diags
 	}
 
+	if (gw.Settings.CACertFile == "") != (gw.Settings.CAKeyFile == "") {
+		diags = append(diags, &hcl.Diagnostic{
+			Severity: hcl.DiagError,
+			Summary:  "Incomplete external CA",
+			Detail:   "Set both `ca_cert_file` and `ca_key_file` in the `gateway { ... }` block, or neither.",
+		})
+	}
+
 	if !gw.IsWireGuardEnabled() && !gw.IsTailscaleEnabled() {
 		diags = append(diags, &hcl.Diagnostic{
 			Severity: hcl.DiagError,
@@ -1156,8 +1308,37 @@ func validateOperational(gw *Gateway) hcl.Diagnostics {
 		})
 	}
 
+	if listen := gw.Settings.EnrollmentListen; listen != "" {
+		if _, port, err := net.SplitHostPort(listen); err != nil {
+			diags = append(diags, &hcl.Diagnostic{
+				Severity: hcl.DiagError,
+				Summary:  "Invalid enrollment_listen",
+				Detail:   fmt.Sprintf("enrollment_listen = %q is not a host:port address.", listen),
+			})
+		} else if n, perr := strconv.Atoi(port); perr != nil || n < 1 || n > 65535 {
+			diags = append(diags, &hcl.Diagnostic{
+				Severity: hcl.DiagError,
+				Summary:  "Invalid enrollment_listen",
+				Detail:   fmt.Sprintf("enrollment_listen = %q has no valid port (1-65535).", listen),
+			})
+		} else if listensOverlap(listen, gw.Settings.DashboardListen) {
+			diags = append(diags, &hcl.Diagnostic{
+				Severity: hcl.DiagError,
+				Summary:  "Invalid enrollment_listen",
+				Detail:   fmt.Sprintf("enrollment_listen = %q overlaps dashboard_listen = %q; use a different port.", listen, gw.Settings.DashboardListen),
+			})
+		}
+	}
+
 	if gw.IsWireGuardEnabled() {
 		w := gw.Settings.WireGuard
+		if w.MTU != nil && (*w.MTU < WireGuardMinMTU || *w.MTU > WireGuardMaxMTU) {
+			diags = append(diags, &hcl.Diagnostic{
+				Severity: hcl.DiagError,
+				Summary:  "Invalid wireguard.mtu",
+				Detail:   fmt.Sprintf("mtu = %d must be between %d and %d bytes.", *w.MTU, WireGuardMinMTU, WireGuardMaxMTU),
+			})
+		}
 		if w.SubnetCIDR == "" {
 			diags = append(diags, &hcl.Diagnostic{
 				Severity: hcl.DiagError,
@@ -1196,6 +1377,8 @@ func validateOperational(gw *Gateway) hcl.Diagnostics {
 		}
 	}
 
+	diags = append(diags, validateOIDC(gw)...)
+
 	if gw.Settings.DashboardSessionTTL != "" {
 		if _, err := DashboardSessionTTLFromString(gw.Settings.DashboardSessionTTL); err != nil {
 			diags = append(diags, &hcl.Diagnostic{
@@ -1213,6 +1396,21 @@ func validateOperational(gw *Gateway) hcl.Diagnostics {
 	diags = append(diags, validateRetentionDuration("actions_keep", gw.Settings.ActionsKeep)...)
 
 	diags = append(diags, validateLimits(gw.Settings.Limits)...)
+	diags = append(diags, validateAuditLog(gw.Settings.AuditLog)...)
+
+	if s := gw.Settings.Secrets; s != nil && s.Kubernetes != nil && s.Kubernetes.RefreshInterval != "" {
+		d, err := time.ParseDuration(s.Kubernetes.RefreshInterval)
+		if err == nil && d < time.Second {
+			err = fmt.Errorf("must be at least 1s")
+		}
+		if err != nil {
+			diags = append(diags, &hcl.Diagnostic{
+				Severity: hcl.DiagError,
+				Summary:  "Invalid secrets.kubernetes.refresh_interval",
+				Detail:   fmt.Sprintf("refresh_interval = %q: %v. Use a time.ParseDuration string like \"30s\" or \"5m\".", s.Kubernetes.RefreshInterval, err),
+			})
+		}
+	}
 
 	return diags
 }
@@ -1316,8 +1514,10 @@ func extractPolicyBlocks(body hcl.Body) (hcl.Blocks, hcl.Diagnostics) {
 	schema := &hcl.BodySchema{
 		Blocks: []hcl.BlockHeaderSchema{
 			{Type: "approver", LabelNames: []string{"type", "name"}},
+			{Type: "broker", LabelNames: []string{"type", "name"}},
 			{Type: "credential", LabelNames: []string{"type", "name"}},
 			{Type: "endpoint", LabelNames: []string{"type", "name"}},
+			{Type: "enrollment", LabelNames: []string{"type", "name"}},
 			{Type: "rule", LabelNames: []string{"name"}},
 			{Type: "profile", LabelNames: []string{"name"}},
 			{Type: "tunnel", LabelNames: []string{"type", "name"}},
@@ -1403,7 +1603,7 @@ func decodePolicyBlocks(p *Policy, table *SymbolTable, evalCtx *hcl.EvalContext,
 	// ordering — symbols are populated in pass 1 — but matching decode
 	// order to compile order keeps Order[] stable across the file's
 	// declaration sequence and avoids surprising readers.
-	for _, kind := range []Kind{KindApprover, KindCredential, KindTunnel, KindEndpoint, KindRule} {
+	for _, kind := range []Kind{KindApprover, KindBroker, KindCredential, KindTunnel, KindEndpoint, KindRule, KindEnrollment} {
 		for _, sym := range table.byKind[kind] {
 			plugin := Lookup(sym.Kind, sym.Type)
 			if plugin == nil {
@@ -1435,7 +1635,7 @@ func decodePolicyBlocks(p *Policy, table *SymbolTable, evalCtx *hcl.EvalContext,
 			}
 			refs, refDiags := resolveRefs(target, sym.Name, plugin, table, sym.Block.DefRange)
 			diags = append(diags, refDiags...)
-			ctx := &BuildCtx{Refs: refs, Symbols: table, Block: sym.Block}
+			ctx := &BuildCtx{Refs: refs, Symbols: table, Policy: p, Block: sym.Block}
 			if plugin.Validate != nil {
 				diags = append(diags, plugin.Validate(target, sym.Name, ctx)...)
 			}
@@ -1459,12 +1659,19 @@ func decodePolicyBlocks(p *Policy, table *SymbolTable, evalCtx *hcl.EvalContext,
 				p.Endpoints[sym.Name] = ent
 			case KindRule:
 				p.Rules[sym.Name] = ent
+			case KindEnrollment:
+				p.Enrollments[sym.Name] = ent
+			case KindBroker:
+				p.Brokers[sym.Name] = ent
 			}
 			p.Order = append(p.Order, sym.Name)
 		}
 	}
 
 	diags = append(diags, validateCredentialBindings(p)...)
+	diags = append(diags, validateCredentialSecretRefs(p)...)
+	diags = append(diags, validateProfileBrokeredCredentials(p)...)
+	diags = append(diags, validateBrokeredSecretSlots(p)...)
 	diags = append(diags, validateProfileDisambiguators(p, table)...)
 
 	_ = configDir // file-include resolution will use this in a follow-up
@@ -1646,8 +1853,12 @@ func validateProfileDisambiguators(p *Policy, table *SymbolTable) hcl.Diagnostic
 		// postgres_credential.user is BOTH the wire-protocol user
 		// AND the dispatch discriminator) and have to be set even
 		// when the binding doesn't need disambiguation.
+		//
+		// A profile-inline `placeholder` is allowed: it gates the
+		// credential to requests that carry it, also on a unique
+		// binding (see runtime.ResolveCredential).
 		for credName := range members {
-			inline := pr.Disambiguators[credName]
+			inline := withoutField(pr.Disambiguators[credName], "placeholder")
 			if len(inline) == 0 {
 				continue
 			}
@@ -1679,6 +1890,20 @@ func validateProfileDisambiguators(p *Policy, table *SymbolTable) hcl.Diagnostic
 		}
 	}
 	return diags
+}
+
+// withoutField returns d without the named field.
+func withoutField(d map[string]string, field string) map[string]string {
+	if _, ok := d[field]; !ok {
+		return d
+	}
+	out := make(map[string]string, len(d))
+	for k, v := range d {
+		if k != field {
+			out[k] = v
+		}
+	}
+	return out
 }
 
 // disambiguatorSet returns the set of allowed disambiguator field
@@ -1924,4 +2149,26 @@ func decodeProfileCredEntry(profile string, v cty.Value, rng *hcl.Range) profile
 		out.disambig = nil
 	}
 	return out
+}
+
+// listensOverlap reports whether two host:port bind addresses cannot both be
+// bound: the ports match and the hosts are equal or one is a wildcard.
+// An empty or malformed b never overlaps.
+func listensOverlap(a, b string) bool {
+	ha, pa, err := net.SplitHostPort(a)
+	if err != nil {
+		return false
+	}
+	hb, pb, err := net.SplitHostPort(b)
+	if err != nil || pa != pb {
+		return false
+	}
+	wildcard := func(h string) bool {
+		if h == "" {
+			return true
+		}
+		ip, err := netip.ParseAddr(h)
+		return err == nil && ip.IsUnspecified()
+	}
+	return wildcard(ha) || wildcard(hb) || strings.EqualFold(ha, hb)
 }

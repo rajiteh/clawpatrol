@@ -7,6 +7,7 @@ package all
 
 import (
 	_ "github.com/denoland/clawpatrol/internal/config/plugins/approvers" // register built-in plugin
+	_ "github.com/denoland/clawpatrol/internal/config/plugins/brokers"
 	_ "github.com/denoland/clawpatrol/internal/config/plugins/credentials"
 	_ "github.com/denoland/clawpatrol/internal/config/plugins/endpoints"
 	// Facet packages register their facet runtime only. The single
@@ -15,6 +16,7 @@ import (
 	// time.
 	_ "github.com/denoland/clawpatrol/internal/config/plugins/facets/https"
 	_ "github.com/denoland/clawpatrol/internal/config/plugins/facets/k8s"
+	_ "github.com/denoland/clawpatrol/internal/config/plugins/facets/net"
 	_ "github.com/denoland/clawpatrol/internal/config/plugins/facets/sql"
 	_ "github.com/denoland/clawpatrol/internal/config/plugins/facets/ssh"
 	_ "github.com/denoland/clawpatrol/internal/config/plugins/rules"

@@ -39,6 +39,13 @@ export function Header({
           <NavLink href="#/devices" label="Devices" active={devicesActive}>
             <DesktopNavIcon />
           </NavLink>
+          <NavLink
+            href="#/peers"
+            label="History"
+            active={currentRoute === "peers" || currentRoute === "peer"}
+          >
+            <Icon paths={["M3 12a9 9 0 1 0 3-6.7L3 8", "M3 3v5h5", "M12 7v5l3 2"]} />
+          </NavLink>
           <NavLink href="#/analytics" label="Analytics" active={currentRoute === "analytics"}>
             <Icon paths={["M3 3v18h18", "m7 16 4-8 4 4 4-6"]} />
           </NavLink>
