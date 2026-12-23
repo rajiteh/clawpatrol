@@ -1,4 +1,4 @@
-# Strict egress NetworkPolicy for agent Pods: the gateway Pods on TCP 8080 and
+# Strict egress NetworkPolicy for agent Pods: the gateway Pods on TCP 8081 and
 # UDP 51820, and nothing else. There is no DNS rule, so the bridge needs a
 # --resolve entry for each gateway name.
 #
@@ -13,7 +13,8 @@
 #
 # NetworkPolicy cannot tell the bridge from the workload, because both use the
 # Pod IP. The workload can reach the gateway Pods on these two ports too: the
-# dashboard (behind its password) and the register endpoint (needs a token).
+# enrollment API (needs a token) and the WireGuard endpoint. The dashboard is
+# on loopback in the gateway Pod.
 #
 # The CNI must enforce NetworkPolicy, such as Calico or Cilium.
 apiVersion: networking.k8s.io/v1
@@ -40,6 +41,6 @@ spec:
               app: clawpatrol-gateway
       ports:
         - protocol: TCP
-          port: 8080
+          port: 8081
         - protocol: UDP
           port: 51820

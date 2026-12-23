@@ -21,7 +21,7 @@
 #   - Gateway namespace: `clawpatrol`, selected through the standard
 #     `kubernetes.io/metadata.name` namespace label.
 #   - Gateway Pod label: `app: clawpatrol-gateway`.
-#   - Gateway API: TCP 8080.
+#   - Gateway enrollment API: TCP 8081 (enrollment_listen).
 #   - WireGuard endpoint: UDP 51820.
 #   - If the bridge enrolls through the gateway public_url behind a TLS
 #     ingress, allow egress to that ingress instead of (or as well as) the
@@ -70,7 +70,7 @@ spec:
               app: clawpatrol-gateway
       ports:
         - protocol: TCP
-          port: 8080
+          port: 8081
         - protocol: UDP
           port: 51820
     # Cluster DNS.

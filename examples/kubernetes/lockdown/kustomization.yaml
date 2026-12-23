@@ -7,12 +7,12 @@
 #     - ../lockdown
 #
 # The component makes these changes to the base:
-#   - gateway-services.yaml: the `clawpatrol-api` (TCP 8080) and
+#   - gateway-services.yaml: the `clawpatrol-api` (TCP 8081) and
 #     `clawpatrol-wg` (UDP 51820) Services get pinned ClusterIPs.
 #   - The agent bridge gets one `--resolve` entry for each Service name, so it
 #     reaches the gateway API and the WireGuard endpoint without DNS.
 #   - agent-egress-networkpolicy.yaml: agent Pods can send only to the gateway
-#     Pods on TCP 8080 and UDP 51820. There is no DNS rule.
+#     Pods on TCP 8081 and UDP 51820. There is no DNS rule.
 #
 # The component does not change gateway.hcl. `wireguard.endpoint` must stay
 # `clawpatrol-wg.clawpatrol.svc:51820`, the name that the second `--resolve`

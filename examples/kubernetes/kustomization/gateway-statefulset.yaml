@@ -23,8 +23,9 @@ spec:
           image: ghcr.io/denoland/clawpatrol:latest
           args: ["gateway", "/etc/clawpatrol/gateway.hcl"]
           ports:
-            - name: http
-              containerPort: 8080
+            # enrollment_listen. The dashboard listens on loopback only.
+            - name: enrollment
+              containerPort: 8081
             - name: wireguard
               containerPort: 51820
               protocol: UDP
@@ -33,7 +34,7 @@ spec:
           readinessProbe:
             httpGet:
               path: /readyz
-              port: http
+              port: enrollment
             periodSeconds: 5
           volumeMounts:
             - name: config
