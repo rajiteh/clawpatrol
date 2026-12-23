@@ -237,6 +237,10 @@ func emitGatewayBlock(body *hclwrite.Body, s *GatewaySettings) {
 		emitAuditLogBlock(gw, s.AuditLog)
 	}
 
+	if s.OIDC != nil {
+		emitOIDCBlock(gw, s.OIDC)
+	}
+
 	if s.WireGuard != nil {
 		emitWireGuardBlock(gw, s.WireGuard)
 	}
