@@ -753,9 +753,15 @@ func (w *webMux) apiEnvPushdown(rw http.ResponseWriter, r *http.Request) {
 	credSeen := map[string]bool{}
 	// Endpoints in this profile, plus the credentials they bind.
 	// Credentials are emitted first (so credential-shaped
-	// placeholders win on duplicate names), endpoints second.
-	for _, ep := range prof.Endpoints {
-		for _, ent := range ep.Credentials {
+	// placeholders win on duplicate names), endpoints second. Sorted
+	// so the first credential wins a name clash on every call.
+	epNames := make([]string, 0, len(prof.Endpoints))
+	for name := range prof.Endpoints {
+		epNames = append(epNames, name)
+	}
+	sort.Strings(epNames)
+	for _, name := range epNames {
+		for _, ent := range profileEndpointEntities(prof, name) {
 			if ent == nil || ent.Symbol == nil || credSeen[ent.Symbol.Name] {
 				continue
 			}
@@ -764,7 +770,7 @@ func (w *webMux) apiEnvPushdown(rw http.ResponseWriter, r *http.Request) {
 			if !ok {
 				continue
 			}
-			for _, ev := range provider.EnvVars() {
+			for _, ev := range withProfilePlaceholder(prof, ent, provider.EnvVars()) {
 				add(ev.Name, ev.Value, ev.Description, ent.Plugin.Type)
 			}
 		}
