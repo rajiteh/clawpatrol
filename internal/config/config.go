@@ -258,6 +258,11 @@ type GatewaySettings struct {
 	// are emitted and there is no added per-request overhead.
 	GenAITelemetry *GenAITelemetryBlock `hcl:"genai_telemetry,block"`
 
+	// AuditLog, if present, writes persisted request events and
+	// enrolled peer session starts and ends as JSON lines to a file or
+	// stdout. See AuditLogBlock.
+	AuditLog *AuditLogBlock `hcl:"audit_log,block"`
+
 	// WireGuard, if present, enables the embedded userspace WireGuard
 	// server. Required block when running WG-mode deployments.
 	WireGuard *WireGuardBlock `hcl:"wireguard,block"`
@@ -1351,6 +1356,7 @@ func validateOperational(gw *Gateway) hcl.Diagnostics {
 	diags = append(diags, validateRetentionDuration("actions_keep", gw.Settings.ActionsKeep)...)
 
 	diags = append(diags, validateLimits(gw.Settings.Limits)...)
+	diags = append(diags, validateAuditLog(gw.Settings.AuditLog)...)
 
 	if s := gw.Settings.Secrets; s != nil && s.Kubernetes != nil && s.Kubernetes.RefreshInterval != "" {
 		d, err := time.ParseDuration(s.Kubernetes.RefreshInterval)

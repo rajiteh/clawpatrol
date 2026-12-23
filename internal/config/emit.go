@@ -233,6 +233,9 @@ func emitGatewayBlock(body *hclwrite.Body, s *GatewaySettings) {
 			bl.SetAttributeValue("body_storage", cty.StringVal(s.Limits.BodyStorage))
 		}
 	}
+	if s.AuditLog != nil {
+		emitAuditLogBlock(gw, s.AuditLog)
+	}
 
 	if s.WireGuard != nil {
 		emitWireGuardBlock(gw, s.WireGuard)
